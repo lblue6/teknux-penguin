@@ -3,6 +3,7 @@
 #include "core/game_entry.hpp"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace parrotlichii::backend {
@@ -13,6 +14,7 @@ struct LaunchRequest {
     std::string teknoparrot_root;
     bool test_menu = false;
     bool fullscreen = true;
+    bool prefer_direct_wine = false;
     bool use_gamescope = false;
     bool use_mangohud = false;
     bool enable_fsr = true;
@@ -26,6 +28,7 @@ struct LaunchCommand {
     std::vector<std::string> arguments;
     std::string working_directory;
     std::string runner_name;
+    std::vector<std::pair<std::string, std::string>> environment;
 };
 
 /// Strategy interface decoupling the Qt6 UI from the underlying launcher

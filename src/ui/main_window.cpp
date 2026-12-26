@@ -1,7 +1,9 @@
 #include "ui/main_window.hpp"
 
 #include "backend/runner_factory.hpp"
+#include "backend/wine_locator.hpp"
 #include "core/app_settings.hpp"
+#include "core/deck_keymap.hpp"
 #include "core/library_cache.hpp"
 #include "core/library_scanner.hpp"
 #include "steamos/steam_shortcut_writer.hpp"
@@ -17,6 +19,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QUrl>
@@ -80,6 +83,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     scan_btn->setObjectName("SteamButton");
 
     auto* bios_btn = new QPushButton("Set BIOS / TP Folder...", sidebar);
+    auto* controls_btn = new QPushButton("Steam Deck Controls", sidebar);
 
     side_layout->addWidget(brand_title);
     side_layout->addWidget(brand_sub);
@@ -88,6 +92,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     side_layout->addWidget(open_file_btn);
     side_layout->addWidget(scan_btn);
     side_layout->addWidget(bios_btn);
+    side_layout->addWidget(controls_btn);
 
     // Main Content Area
     auto* content_layout = new QVBoxLayout();
@@ -217,6 +222,17 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         settings_.bios_dir = dir.toStdString();
         settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
         load_library();
+    });
+
+    connect(controls_btn, &QPushButton::clicked, this, [this]() {
+        const auto rt = backend::WineLocator::detect_best_runtime();
+        QString text = QString("Runtime: %1\n\nDefault Steam Deck Arcade Layout:\n")
+            .arg(rt.found ? QString::fromStdString(rt.display_name) : "Not detected (install Proton/Wine)");
+        for (const auto& b : core::DeckKeymap::default_player1_bindings()) {
+            text += QString("• %1  →  %2\n")
+                .arg(QString::fromStdString(b.friendly_label), QString::fromStdString(b.deck_control));
+        }
+        QMessageBox::information(this, "Steam Deck Controls — Teknux Penguin", text);
     });
 }
 
@@ -365,10 +381,20 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
         qt_args.push_back(QString::fromStdString(arg));
     }
 
-    const bool started = QProcess::startDetached(
-        QString::fromStdString(cmd.program),
-        qt_args,
-        QString::fromStdString(cmd.working_directory));
+    QProcess process;
+    process.setProgram(QString::fromStdString(cmd.program));
+    process.setArguments(qt_args);
+    process.setWorkingDirectory(QString::fromStdString(cmd.working_directory));
+
+    if (!cmd.environment.empty()) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const auto& [k, v] : cmd.environment) {
+            env.insert(QString::fromStdString(k), QString::fromStdString(v));
+        }
+        process.setProcessEnvironment(env);
+    }
+
+    const bool started = process.startDetached();
 
     if (!started) {
         QMessageBox::warning(this, "Launch Failed",

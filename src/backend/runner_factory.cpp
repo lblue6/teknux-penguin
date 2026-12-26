@@ -1,5 +1,6 @@
 #include "backend/runner_factory.hpp"
 
+#include "backend/wine_locator.hpp"
 #include "core/profile_filter.hpp"
 
 #include <filesystem>
@@ -17,6 +18,7 @@ LaunchCommand wrap_with_gamescope(LaunchCommand inner, const LaunchRequest& req)
     wrapped.program = "gamescope";
     wrapped.working_directory = inner.working_directory;
     wrapped.runner_name = inner.runner_name + " + gamescope";
+    wrapped.environment = std::move(inner.environment);
 
     wrapped.arguments.push_back("-W");
     wrapped.arguments.push_back(std::to_string(req.target_width));
@@ -48,6 +50,30 @@ public:
     }
 
     [[nodiscard]] LaunchCommand build_command(const LaunchRequest& request) const override {
+        // When direct Wine/Proton mode is requested and an executable is known,
+        // launch the arcade PC binary directly without opening TeknoParrotUi.
+        if (request.prefer_direct_wine && !request.game.detected_executable_path.empty()) {
+            const auto runtime = WineLocator::detect_best_runtime();
+            if (runtime.found) {
+                LaunchCommand cmd;
+                cmd.program = runtime.executable_path;
+                cmd.working_directory = request.game.detected_root_dir.empty()
+                    ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
+                    : request.game.detected_root_dir;
+                cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
+
+                const std::string prefix = WineLocator::prefix_for_game(request.game.id);
+                if (runtime.is_proton) {
+                    cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
+                    cmd.arguments.push_back("run");
+                } else {
+                    cmd.environment.emplace_back("WINEPREFIX", prefix);
+                }
+                cmd.arguments.push_back(request.game.detected_executable_path);
+                return wrap_with_gamescope(std::move(cmd), request);
+            }
+        }
+
         LaunchCommand cmd;
         const std::filesystem::path root(request.teknoparrot_root);
         cmd.program = (root / "TeknoParrotUi").string();
@@ -73,6 +99,30 @@ public:
     }
 
     [[nodiscard]] LaunchCommand build_command(const LaunchRequest& request) const override {
+        // When direct Wine/Proton mode is requested and an executable is known,
+        // launch the arcade PC binary directly without opening TeknoParrotUi.
+        if (request.prefer_direct_wine && !request.game.detected_executable_path.empty()) {
+            const auto runtime = WineLocator::detect_best_runtime();
+            if (runtime.found) {
+                LaunchCommand cmd;
+                cmd.program = runtime.executable_path;
+                cmd.working_directory = request.game.detected_root_dir.empty()
+                    ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
+                    : request.game.detected_root_dir;
+                cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
+
+                const std::string prefix = WineLocator::prefix_for_game(request.game.id);
+                if (runtime.is_proton) {
+                    cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
+                    cmd.arguments.push_back("run");
+                } else {
+                    cmd.environment.emplace_back("WINEPREFIX", prefix);
+                }
+                cmd.arguments.push_back(request.game.detected_executable_path);
+                return wrap_with_gamescope(std::move(cmd), request);
+            }
+        }
+
         LaunchCommand cmd;
         const std::filesystem::path root(request.teknoparrot_root);
         cmd.program = (root / "TeknoParrotUi").string();
