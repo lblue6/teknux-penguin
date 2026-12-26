@@ -1,0 +1,21 @@
+# TeknoParrot input-device access rules.
+#
+# Grants the CURRENTLY LOGGED-IN desktop user read access to input event
+# devices via systemd-logind "uaccess" ACLs. This is the same mechanism
+# desktop Linux uses for sound cards, webcams and game controllers:
+#  - no root needed at runtime
+#  - no 'input' group membership needed
+#  - access is scoped to the active seat session only (revoked on logout /
+#    user switch), unlike the permanent 'input' group approach.
+#
+# Needed so TeknoParrot can read light-gun / mouse / keyboard devices for
+# gun games (aim + trigger + Test/Service keys) without running as root.
+#
+# After reviewing the rule, run these commands from the launcher directory:
+#   sudo install -m 0644 setup/70-teknoparrot-input.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+#   sudo udevadm trigger --subsystem-match=input
+# Restart the launcher as your normal desktop user.
+# To uninstall, remove /etc/udev/rules.d/70-teknoparrot-input.rules and reboot.
+
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"

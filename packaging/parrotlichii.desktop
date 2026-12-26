@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Teknux Penguin
+Comment=Lichii-inspired TeknoParrot frontend for Linux & SteamOS
+Icon=parrotlichii
+Exec=parrotlichii %F
+Terminal=false
+Categories=Game;Emulator;
+Keywords=arcade;teknoparrot;steamos;steamdeck;jvs;lindbergh;
+StartupNotify=true

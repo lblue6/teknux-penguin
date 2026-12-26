@@ -1,0 +1,15 @@
+# Build outputs
+build/
+build-linux/
+AppDir/
+*.AppImage
+linuxdeploy
+linuxdeploy-plugin-qt
+
+# OS / Editor files
+.DS_Store
+*.tmp
+*.o
+*.a
+.vscode/
+.idea/

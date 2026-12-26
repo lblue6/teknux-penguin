@@ -1,0 +1,51 @@
+name: Build Teknux Penguin AppImage (SteamOS x86_64)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build \
+            qt6-base-dev qt6-svg-dev libgl1-mesa-dev \
+            fuse libfuse2 file wget
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Package AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ARCH: x86_64
+        run: |
+          DESTDIR=AppDir cmake --install build
+          wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          wget -q -O linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          ./linuxdeploy --appdir AppDir \
+            --executable AppDir/usr/bin/parrotlichii \
+            --desktop-file packaging/parrotlichii.desktop \
+            --icon-file assets/icons/teknoparrot.png \
+            --plugin qt \
+            --output appimage
+          mv Teknux_Penguin-*.AppImage TeknuxPenguin-x86_64.AppImage || mv *.AppImage TeknuxPenguin-x86_64.AppImage
+
+      - name: Upload Steam Deck AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeknuxPenguin-x86_64-AppImage
+          path: TeknuxPenguin-x86_64.AppImage

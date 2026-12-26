@@ -1,0 +1,325 @@
+#include "ui/main_window.hpp"
+
+#include "backend/runner_factory.hpp"
+#include "core/library_cache.hpp"
+#include "core/library_scanner.hpp"
+#include "steamos/steam_shortcut_writer.hpp"
+#include "steamos/udev_checker.hpp"
+#include "steamos/xdg_paths.hpp"
+#include "ui/spotlight_header.hpp"
+#include "ui/theme.hpp"
+
+#include <QCoreApplication>
+#include <QFileDialog>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QProcess>
+#include <QPushButton>
+#include <QStatusBar>
+#include <QUrl>
+#include <QVBoxLayout>
+
+namespace parrotlichii::ui {
+
+MainWindow::MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QWidget* parent)
+    : QMainWindow(parent),
+      teknoparrot_root_(teknoparrot_root),
+      steam_deck_mode_(steam_deck_mode) {
+    setWindowTitle("Teknux Penguin — TeknoParrot for Linux & SteamOS");
+    setAcceptDrops(true);
+    resize(steam_deck_mode_ ? 1280 : 1440, steam_deck_mode_ ? 800 : 860);
+
+    setup_ui(steam_deck_mode_);
+    load_library();
+}
+
+void MainWindow::setup_ui(bool steam_deck_mode) {
+    auto* central = new QWidget(this);
+    auto* root_layout = new QHBoxLayout(central);
+    root_layout->setContentsMargins(14, 14, 14, 14);
+    root_layout->setSpacing(14);
+
+    // Left Sidebar (Lichii-inspired navigation)
+    auto* sidebar = new QFrame(central);
+    sidebar->setObjectName("Sidebar");
+    sidebar->setFixedWidth(steam_deck_mode ? 210 : 230);
+    auto* side_layout = new QVBoxLayout(sidebar);
+    side_layout->setContentsMargins(12, 14, 12, 14);
+    side_layout->setSpacing(10);
+
+    auto* brand_title = new QLabel("TEKNUX PENGUIN", sidebar);
+    brand_title->setStyleSheet(QString("color: %1; font-size: 15px; font-weight: 800; letter-spacing: 1px;")
+        .arg(BrandPalette::kTeknoRed));
+    auto* brand_sub = new QLabel("Linux & SteamOS Arcade", sidebar);
+    brand_sub->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;")
+        .arg(BrandPalette::kParrotBlue));
+
+    sidebar_nav_ = new QListWidget(sidebar);
+    sidebar_nav_->addItems({
+        "All Compatible Games",
+        "AMD OK (SteamOS Ready)",
+        "Native Linux (ElfLdr2)",
+        "Light Gun / Shooter"
+    });
+    sidebar_nav_->setCurrentRow(0);
+
+    auto* open_file_btn = new QPushButton("Open Game File...", sidebar);
+    open_file_btn->setObjectName("PlayButton");
+
+    auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
+    scan_btn->setObjectName("SteamButton");
+
+    side_layout->addWidget(brand_title);
+    side_layout->addWidget(brand_sub);
+    side_layout->addSpacing(6);
+    side_layout->addWidget(sidebar_nav_, 1);
+    side_layout->addWidget(open_file_btn);
+    side_layout->addWidget(scan_btn);
+
+    // Main Content Area
+    auto* content_layout = new QVBoxLayout();
+    content_layout->setSpacing(12);
+
+    spotlight_ = new SpotlightHeader(central);
+
+    auto* toolbar = new QFrame(central);
+    toolbar->setObjectName("ToolbarCard");
+    auto* tool_layout = new QHBoxLayout(toolbar);
+    tool_layout->setContentsMargins(10, 8, 10, 8);
+    tool_layout->setSpacing(10);
+
+    search_box_ = new QLineEdit(toolbar);
+    search_box_->setPlaceholderText("Search title, platform, or genre...");
+
+    runner_filter_ = new QComboBox(toolbar);
+    runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools"});
+
+    tool_layout->addWidget(search_box_, 1);
+    tool_layout->addWidget(runner_filter_);
+
+    game_table_ = new QTableWidget(central);
+    game_table_->setColumnCount(5);
+    game_table_->setHorizontalHeaderLabels({"Title", "Platform", "Runner", "Year", "AMD"});
+    game_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    game_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    game_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    game_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+
+    content_layout->addWidget(spotlight_);
+    content_layout->addWidget(toolbar);
+    content_layout->addWidget(game_table_, 1);
+
+    root_layout->addWidget(sidebar);
+    root_layout->addLayout(content_layout, 1);
+    setCentralWidget(central);
+
+    status_label_ = new QLabel(this);
+    statusBar()->addPermanentWidget(status_label_);
+
+    connect(sidebar_nav_, &QListWidget::currentRowChanged, this, [this](int) { apply_filters(); });
+    connect(search_box_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filters(); });
+    connect(runner_filter_, &QComboBox::currentTextChanged, this, [this](const QString&) { apply_filters(); });
+
+    connect(game_table_, &QTableWidget::currentCellChanged, this,
+        [this](int row, int, int, int) {
+            if (row >= 0 && static_cast<size_t>(row) < filtered_indices_.size()) {
+                spotlight_->set_game(all_games_[filtered_indices_[static_cast<size_t>(row)]]);
+            }
+        });
+
+    connect(spotlight_, &SpotlightHeader::play_requested, this, [this](const QString& id) {
+        handle_launch(id, false);
+    });
+    connect(spotlight_, &SpotlightHeader::test_menu_requested, this, [this](const QString& id) {
+        handle_launch(id, true);
+    });
+    connect(spotlight_, &SpotlightHeader::add_to_steam_requested, this, [this](const QString& id) {
+        const auto* game = find_game(id);
+        if (!game) {
+            return;
+        }
+        const auto vdf_paths = steamos::SteamShortcutWriter::find_shortcuts_vdf_paths();
+        if (vdf_paths.empty()) {
+            QMessageBox::information(this, "Steam Not Found",
+                "Could not find Steam's userdata/*/config/shortcuts.vdf on this system.\n"
+                "Run Teknux Penguin on SteamOS or Linux with Steam installed.");
+            return;
+        }
+        const QString cli_path = QCoreApplication::applicationDirPath() + "/parrotlichii-cli";
+        const auto result = steamos::SteamShortcutWriter::add_game_shortcut(
+            vdf_paths.front(),
+            *game,
+            cli_path.toStdString(),
+            teknoparrot_root_.toStdString());
+        if (result.ok) {
+            QMessageBox::information(this, "Added to SteamOS", QString::fromStdString(result.message));
+        } else {
+            QMessageBox::warning(this, "Steam Shortcut Error", QString::fromStdString(result.message));
+        }
+    });
+
+    connect(open_file_btn, &QPushButton::clicked, this, [this]() {
+        const QString file = QFileDialog::getOpenFileName(
+            this,
+            "Select Game Executable",
+            QString(),
+            "Arcade Executables (*.exe *.elf);;All Files (*)");
+        if (!file.isEmpty()) {
+            open_game_file(file);
+        }
+    });
+
+    connect(scan_btn, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(this, "Select Arcade Games Directory");
+        if (dir.isEmpty()) {
+            return;
+        }
+        core::LibraryScanner scanner(teknoparrot_root_.toStdString());
+        const size_t found = scanner.scan_game_directories(all_games_, {dir.toStdString()});
+        core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+        status_label_->setText(QString("Matched %1 installed game(s) — cache saved").arg(found));
+        apply_filters();
+    });
+}
+
+void MainWindow::load_library() {
+    core::LibraryScanner scanner(teknoparrot_root_.toStdString());
+    all_games_ = scanner.load_compatible_games();
+    const size_t restored = core::LibraryCache::load(
+        steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+    apply_filters();
+
+    const QString udev_state = steamos::UdevChecker::is_input_rule_installed() ? "udev: OK" : "udev: missing";
+    status_label_->setText(QString("%1 compatible games (%2 cached)  |  %3")
+        .arg(all_games_.size()).arg(restored).arg(udev_state));
+}
+
+void MainWindow::apply_filters() {
+    const int nav_row = sidebar_nav_->currentRow();
+    const QString query = search_box_->text().trimmed().toLower();
+    const QString runner = runner_filter_->currentText();
+
+    filtered_indices_.clear();
+    for (size_t i = 0; i < all_games_.size(); ++i) {
+        const auto& g = all_games_[i];
+
+        if (nav_row == 1 && g.amd != core::GpuCompat::Ok) continue;
+        if (nav_row == 2 && g.emulator_type != "ElfLdr2" && g.emulator_type != "Lindbergh") continue;
+        if (nav_row == 3 && !g.gun_game) continue;
+
+        if (runner != "All Runners" && QString::fromStdString(g.emulator_type) != runner) continue;
+
+        if (!query.isEmpty()) {
+            const QString hay = QString::fromStdString(g.display_name + " " + g.platform + " " + g.genre).toLower();
+            if (!hay.contains(query)) continue;
+        }
+
+        filtered_indices_.push_back(i);
+    }
+
+    game_table_->setRowCount(static_cast<int>(filtered_indices_.size()));
+    for (size_t row = 0; row < filtered_indices_.size(); ++row) {
+        const auto& g = all_games_[filtered_indices_[row]];
+        game_table_->setItem(static_cast<int>(row), 0, new QTableWidgetItem(QString::fromStdString(g.display_name)));
+        game_table_->setItem(static_cast<int>(row), 1, new QTableWidgetItem(QString::fromStdString(g.platform)));
+        game_table_->setItem(static_cast<int>(row), 2, new QTableWidgetItem(QString::fromStdString(g.emulator_type)));
+        game_table_->setItem(static_cast<int>(row), 3, new QTableWidgetItem(QString::fromStdString(g.release_year)));
+        game_table_->setItem(static_cast<int>(row), 4,
+            new QTableWidgetItem(QString::fromStdString(core::gpu_compat_to_string(g.amd))));
+    }
+
+    if (!filtered_indices_.empty()) {
+        game_table_->selectRow(0);
+    }
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (event->mimeData()->hasUrls()) {
+        event->acceptProposedAction();
+    }
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    const auto urls = event->mimeData()->urls();
+    if (urls.isEmpty()) {
+        return;
+    }
+
+    const QString local_path = urls.first().toLocalFile();
+    if (local_path.isEmpty()) {
+        return;
+    }
+
+    if (std::filesystem::is_directory(local_path.toStdString())) {
+        core::LibraryScanner scanner(teknoparrot_root_.toStdString());
+        const size_t found = scanner.scan_game_directories(all_games_, {local_path.toStdString()});
+        core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+        status_label_->setText(QString("Matched %1 installed game(s) — cache saved").arg(found));
+        apply_filters();
+    } else {
+        open_game_file(local_path);
+    }
+}
+
+void MainWindow::open_game_file(const QString& file_path) {
+    core::LibraryScanner scanner(teknoparrot_root_.toStdString());
+    const auto matched_idx = scanner.match_executable_file(all_games_, file_path.toStdString());
+    if (!matched_idx.has_value()) {
+        QMessageBox::warning(
+            this,
+            "Game Not Recognized",
+            QString("Could not match '%1' to a TeknoParrot profile.\nTry selecting the game's folder with 'Scan Games Folder'.")
+                .arg(file_path));
+        return;
+    }
+
+    const auto& game = all_games_[*matched_idx];
+    core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+    spotlight_->set_game(game);
+    status_label_->setText(QString("Ready to play: %1 (saved to cache)").arg(QString::fromStdString(game.display_name)));
+}
+
+const core::GameEntry* MainWindow::find_game(const QString& game_id) const {
+    const std::string id = game_id.toStdString();
+    for (const auto& g : all_games_) {
+        if (g.id == id) {
+            return &g;
+        }
+    }
+    return nullptr;
+}
+
+void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
+    const auto* game = find_game(game_id);
+    if (!game) {
+        return;
+    }
+
+    auto runner = backend::RunnerFactory::create_for_emulator(game->emulator_type);
+    backend::LaunchRequest req;
+    req.game = *game;
+    req.teknoparrot_root = teknoparrot_root_.toStdString();
+    req.test_menu = test_menu;
+    req.use_gamescope = steam_deck_mode_;
+    req.use_mangohud = steam_deck_mode_;
+
+    const auto cmd = runner->build_command(req);
+    QStringList qt_args;
+    for (const auto& arg : cmd.arguments) {
+        qt_args.push_back(QString::fromStdString(arg));
+    }
+
+    const bool started = QProcess::startDetached(
+        QString::fromStdString(cmd.program),
+        qt_args,
+        QString::fromStdString(cmd.working_directory));
+
+    if (!started) {
+        QMessageBox::warning(this, "Launch Failed",
+            QString("Could not start:\n%1 %2").arg(QString::fromStdString(cmd.program), qt_args.join(' ')));
+    }
+}
+
+} // namespace parrotlichii::ui

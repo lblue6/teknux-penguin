@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file>assets/splash/teknux_penguin_splash.jpg</file>
+        <file>assets/icons/teknoparrot.png</file>
+    </qresource>
+</RCC>

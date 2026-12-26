@@ -1,0 +1,43 @@
+#pragma once
+
+#include "core/game_entry.hpp"
+
+#include <string>
+#include <vector>
+
+namespace parrotlichii::backend {
+
+/// Describes how a game should be launched on Linux / SteamOS.
+struct LaunchRequest {
+    core::GameEntry game;
+    std::string teknoparrot_root;
+    bool test_menu = false;
+    bool fullscreen = true;
+    bool use_gamescope = false;
+    bool use_mangohud = false;
+    bool enable_fsr = true;
+    int target_width = 1280;
+    int target_height = 800;
+};
+
+/// Result of constructing or executing a backend command.
+struct LaunchCommand {
+    std::string program;
+    std::vector<std::string> arguments;
+    std::string working_directory;
+    std::string runner_name;
+};
+
+/// Strategy interface decoupling the Qt6 UI from the underlying launcher
+/// (TeknoParrotUi, ElfLoader2, or future open-source OpenParrot backends).
+class IBackendRunner {
+public:
+    virtual ~IBackendRunner() = default;
+
+    [[nodiscard]] virtual std::string name() const = 0;
+
+    /// Builds an argument vector safely (never concatenating into a shell string).
+    [[nodiscard]] virtual LaunchCommand build_command(const LaunchRequest& request) const = 0;
+};
+
+} // namespace parrotlichii::backend
