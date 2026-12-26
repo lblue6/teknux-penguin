@@ -1,0 +1,99 @@
+#include "backend/wine_locator.hpp"
+
+#include "steamos/xdg_paths.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <vector>
+
+namespace parrotlichii::backend {
+
+namespace {
+
+std::string find_in_path(const std::string& binary_name) {
+    const char* path_env = std::getenv("PATH");
+    if (path_env == nullptr) {
+        return {};
+    }
+
+    const std::string path_str(path_env);
+    size_t start = 0;
+    std::error_code ec;
+    while (start <= path_str.size()) {
+        const size_t sep = path_str.find(':', start);
+        const std::string dir = (sep == std::string::npos)
+            ? path_str.substr(start)
+            : path_str.substr(start, sep - start);
+        if (!dir.empty()) {
+            const std::filesystem::path candidate = std::filesystem::path(dir) / binary_name;
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+                return candidate.string();
+            }
+        }
+        if (sep == std::string::npos) {
+            break;
+        }
+        start = sep + 1;
+    }
+    return {};
+}
+
+RuntimeInfo scan_proton_root(const std::filesystem::path& root) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec)) {
+        return {};
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (!entry.is_directory(ec)) {
+            continue;
+        }
+        const auto proton_bin = entry.path() / "proton";
+        if (std::filesystem::is_regular_file(proton_bin, ec)) {
+            RuntimeInfo info;
+            info.found = true;
+            info.is_proton = true;
+            info.executable_path = proton_bin.string();
+            info.display_name = entry.path().filename().string();
+            return info;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+RuntimeInfo WineLocator::detect_best_runtime() {
+    const char* home = std::getenv("HOME");
+    if (home != nullptr && home[0] != '\0') {
+        const std::filesystem::path h(home);
+        const std::vector<std::filesystem::path> proton_dirs = {
+            h / ".local/share/Steam/compatibilitytools.d",
+            h / ".steam/steam/compatibilitytools.d",
+            h / ".local/share/Steam/steamapps/common",
+            h / ".steam/steam/steamapps/common"
+        };
+        for (const auto& dir : proton_dirs) {
+            if (auto found = scan_proton_root(dir); found.found) {
+                return found;
+            }
+        }
+    }
+
+    if (const auto wine = find_in_path("wine"); !wine.empty()) {
+        RuntimeInfo info;
+        info.found = true;
+        info.is_proton = false;
+        info.executable_path = wine;
+        info.display_name = "wine";
+        return info;
+    }
+
+    return {};
+}
+
+std::string WineLocator::prefix_for_game(const std::string& game_id) {
+    const auto prefix = steamos::XdgPaths::data_dir() / "prefixes" / game_id;
+    return prefix.string();
+}
+
+} // namespace parrotlichii::backend

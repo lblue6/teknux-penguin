@@ -1,4 +1,6 @@
 #include "backend/runner_factory.hpp"
+#include "backend/wine_locator.hpp"
+#include "core/deck_keymap.hpp"
 #include "core/json_metadata_parser.hpp"
 #include "core/library_cache.hpp"
 #include "core/library_scanner.hpp"
@@ -104,7 +106,13 @@ int main(int argc, char* argv[]) {
         std::filesystem::remove_all(tmp_dir);
     }
 
-    // 6. Optional live test against a real TeknoParrotUi folder passed as argv[1]
+    // 6. Steam Deck default keymap & Wine/Proton prefix test (for Contra: Evolution)
+    assert(core::DeckKeymap::lookup_control("P1Button1") == "BTN_X");
+    assert(core::DeckKeymap::lookup_control("P1Button2") == "BTN_A");
+    assert(core::DeckKeymap::lookup_control("Service1") == "BTN_SELECT (View)");
+    assert(!backend::WineLocator::prefix_for_game("Contra").empty());
+
+    // 7. Optional live test against a real TeknoParrotUi folder passed as argv[1]
     if (argc >= 2 && std::filesystem::exists(argv[1])) {
         core::LibraryScanner scanner(argv[1]);
         const auto games = scanner.load_compatible_games();

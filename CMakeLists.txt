@@ -23,7 +23,9 @@ add_library(parrotlichii_core STATIC
     src/core/library_scanner.cpp
     src/core/library_cache.cpp
     src/core/app_settings.cpp
+    src/core/deck_keymap.cpp
     src/backend/runner_factory.cpp
+    src/backend/wine_locator.cpp
     src/steamos/xdg_paths.cpp
     src/steamos/udev_checker.cpp
     src/steamos/steam_shortcut_writer.cpp
