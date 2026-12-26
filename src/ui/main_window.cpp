@@ -82,7 +82,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
     scan_btn->setObjectName("SteamButton");
 
-    auto* bios_btn = new QPushButton("Set BIOS / TP Folder...", sidebar);
+    auto* bios_btn = new QPushButton("Set BIOS / Profiles...", sidebar);
     auto* controls_btn = new QPushButton("Steam Deck Controls", sidebar);
 
     side_layout->addWidget(brand_title);
@@ -112,13 +112,8 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     runner_filter_ = new QComboBox(toolbar);
     runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools", "cxbxr"});
 
-    direct_wine_toggle_ = new QCheckBox("Direct Proton/Wine", toolbar);
-    direct_wine_toggle_->setChecked(settings_.prefer_direct_wine);
-    direct_wine_toggle_->setToolTip("Launch Windows arcade executables directly via Proton/Wine without opening TeknoParrotUi");
-
     tool_layout->addWidget(search_box_, 1);
     tool_layout->addWidget(runner_filter_);
-    tool_layout->addWidget(direct_wine_toggle_);
 
     game_table_ = new QTableWidget(central);
     game_table_->setColumnCount(5);
@@ -142,13 +137,6 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     connect(sidebar_nav_, &QListWidget::currentRowChanged, this, [this](int) { apply_filters(); });
     connect(search_box_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filters(); });
     connect(runner_filter_, &QComboBox::currentTextChanged, this, [this](const QString&) { apply_filters(); });
-    connect(direct_wine_toggle_, &QCheckBox::toggled, this, [this](bool checked) {
-        settings_.prefer_direct_wine = checked;
-        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
-        status_label_->setText(checked
-            ? "Launch mode: Direct Proton/Wine (standalone)"
-            : "Launch mode: TeknoParrotUi backend");
-    });
 
     connect(game_table_, &QTableWidget::currentCellChanged, this,
         [this](int row, int, int, int) {
@@ -384,11 +372,20 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     req.game = *game;
     req.teknoparrot_root = teknoparrot_root_.toStdString();
     req.test_menu = test_menu;
-    req.prefer_direct_wine = settings_.prefer_direct_wine;
+    req.prefer_direct_wine = true;
     req.use_gamescope = steam_deck_mode_;
     req.use_mangohud = steam_deck_mode_;
 
     const auto cmd = runner->build_command(req);
+    if (!cmd.error_message.empty() || cmd.program.empty()) {
+        QMessageBox::warning(
+            this,
+            "Cannot Launch Game Directly",
+            QString::fromStdString(cmd.error_message.empty()
+                ? "Standalone launch command could not be constructed."
+                : cmd.error_message));
+        return;
+    }
     QStringList qt_args;
     for (const auto& arg : cmd.arguments) {
         qt_args.push_back(QString::fromStdString(arg));

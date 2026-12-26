@@ -60,16 +60,18 @@ int main(int argc, char* argv[]) {
     assert(parsed.config_values.size() == 1);
     assert(parsed.config_values[0].options.size() == 2);
 
-    // 3. Backend runner + gamescope command construction test
+    // 3. Standalone Linux runner + gamescope command construction test
     auto runner = backend::RunnerFactory::create_for_emulator("ElfLdr2");
     backend::LaunchRequest req;
     req.game = parsed;
-    req.teknoparrot_root = "/opt/teknoparrot";
+    req.game.detected_executable_path = "/games/2spicy/elf/apacheM_HD.elf";
+    req.game.detected_root_dir = "/games/2spicy";
     req.use_gamescope = true;
     req.use_mangohud = true;
     req.test_menu = true;
     const auto cmd = runner->build_command(req);
     assert(cmd.program == "gamescope");
+    assert(cmd.error_message.empty());
     assert(cmd.arguments.size() >= 6);
 
     // 4. LibraryCache round-trip test

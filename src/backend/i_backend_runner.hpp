@@ -29,6 +29,7 @@ struct LaunchCommand {
     std::string working_directory;
     std::string runner_name;
     std::vector<std::pair<std::string, std::string>> environment;
+    std::string error_message; ///< Non-empty when standalone launch prerequisites are missing
 };
 
 /// Strategy interface decoupling the Qt6 UI from the underlying launcher

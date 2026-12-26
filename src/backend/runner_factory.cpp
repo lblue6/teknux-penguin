@@ -10,7 +10,7 @@ namespace parrotlichii::backend {
 namespace {
 
 LaunchCommand wrap_with_gamescope(LaunchCommand inner, const LaunchRequest& req) {
-    if (!req.use_gamescope) {
+    if (!req.use_gamescope || inner.program.empty()) {
         return inner;
     }
 
@@ -43,96 +43,74 @@ LaunchCommand wrap_with_gamescope(LaunchCommand inner, const LaunchRequest& req)
     return wrapped;
 }
 
-class TeknoParrotCliRunner final : public IBackendRunner {
+class StandaloneWindowsRunner final : public IBackendRunner {
 public:
     [[nodiscard]] std::string name() const override {
-        return "TeknoParrotUi Runner";
+        return "Teknux Standalone (Proton/Wine)";
     }
 
     [[nodiscard]] LaunchCommand build_command(const LaunchRequest& request) const override {
-        // When direct Wine/Proton mode is requested and an executable is known,
-        // launch the arcade PC binary directly without opening TeknoParrotUi.
-        if (request.prefer_direct_wine && !request.game.detected_executable_path.empty()) {
-            const auto runtime = WineLocator::detect_best_runtime();
-            if (runtime.found) {
-                LaunchCommand cmd;
-                cmd.program = runtime.executable_path;
-                cmd.working_directory = request.game.detected_root_dir.empty()
-                    ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
-                    : request.game.detected_root_dir;
-                cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
-
-                const std::string prefix = WineLocator::prefix_for_game(request.game.id);
-                if (runtime.is_proton) {
-                    cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
-                    cmd.arguments.push_back("run");
-                } else {
-                    cmd.environment.emplace_back("WINEPREFIX", prefix);
-                }
-                cmd.arguments.push_back(request.game.detected_executable_path);
-                return wrap_with_gamescope(std::move(cmd), request);
-            }
-        }
-
         LaunchCommand cmd;
-        const std::filesystem::path root(request.teknoparrot_root);
-        cmd.program = (root / "TeknoParrotUi").string();
-        cmd.working_directory = root.string();
         cmd.runner_name = name();
 
-        cmd.arguments.push_back("--profile=" + request.game.id + ".xml");
-        if (request.test_menu) {
-            cmd.arguments.push_back("--test");
+        if (request.game.detected_executable_path.empty()) {
+            cmd.error_message = "No game executable selected yet. Use 'Open Game File / ZIP...' or 'Scan Games Folder' first.";
+            return cmd;
         }
-        if (request.fullscreen) {
-            cmd.arguments.push_back("--startMinimized");
+
+        const auto runtime = WineLocator::detect_best_runtime();
+        if (!runtime.found) {
+            cmd.error_message = "Proton or Wine was not found on this system. Install Proton-GE or Wine on SteamOS.";
+            return cmd;
+        }
+
+        cmd.program = runtime.executable_path;
+        cmd.working_directory = request.game.detected_root_dir.empty()
+            ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
+            : request.game.detected_root_dir;
+        cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
+
+        const std::string prefix = WineLocator::prefix_for_game(request.game.id);
+        if (runtime.is_proton) {
+            cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
+            cmd.arguments.push_back("run");
+        } else {
+            cmd.environment.emplace_back("WINEPREFIX", prefix);
+        }
+
+        cmd.arguments.push_back(request.game.detected_executable_path);
+        if (request.test_menu && !request.game.test_menu_parameter.empty()) {
+            cmd.arguments.push_back(request.game.test_menu_parameter);
         }
 
         return wrap_with_gamescope(std::move(cmd), request);
     }
 };
 
-class ElfLoader2Runner final : public IBackendRunner {
+class StandaloneLinuxRunner final : public IBackendRunner {
 public:
     [[nodiscard]] std::string name() const override {
-        return "ElfLoader2 (Linux Native)";
+        return "Teknux Native Linux";
     }
 
     [[nodiscard]] LaunchCommand build_command(const LaunchRequest& request) const override {
-        // When direct Wine/Proton mode is requested and an executable is known,
-        // launch the arcade PC binary directly without opening TeknoParrotUi.
-        if (request.prefer_direct_wine && !request.game.detected_executable_path.empty()) {
-            const auto runtime = WineLocator::detect_best_runtime();
-            if (runtime.found) {
-                LaunchCommand cmd;
-                cmd.program = runtime.executable_path;
-                cmd.working_directory = request.game.detected_root_dir.empty()
-                    ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
-                    : request.game.detected_root_dir;
-                cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
-
-                const std::string prefix = WineLocator::prefix_for_game(request.game.id);
-                if (runtime.is_proton) {
-                    cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
-                    cmd.arguments.push_back("run");
-                } else {
-                    cmd.environment.emplace_back("WINEPREFIX", prefix);
-                }
-                cmd.arguments.push_back(request.game.detected_executable_path);
-                return wrap_with_gamescope(std::move(cmd), request);
-            }
-        }
-
         LaunchCommand cmd;
-        const std::filesystem::path root(request.teknoparrot_root);
-        cmd.program = (root / "TeknoParrotUi").string();
-        cmd.working_directory = root.string();
         cmd.runner_name = name();
 
-        cmd.arguments.push_back("--profile=" + request.game.id + ".xml");
-        if (request.test_menu) {
-            cmd.arguments.push_back("--test");
+        if (request.game.detected_executable_path.empty()) {
+            cmd.error_message = "No game ELF executable selected yet. Use 'Open Game File / ZIP...' or 'Scan Games Folder' first.";
+            return cmd;
         }
+
+        cmd.program = request.game.detected_executable_path;
+        cmd.working_directory = request.game.detected_root_dir.empty()
+            ? std::filesystem::path(request.game.detected_executable_path).parent_path().string()
+            : request.game.detected_root_dir;
+
+        if (request.test_menu && !request.game.test_menu_parameter.empty()) {
+            cmd.arguments.push_back(request.game.test_menu_parameter);
+        }
+
         return wrap_with_gamescope(std::move(cmd), request);
     }
 };
@@ -142,9 +120,9 @@ public:
 std::unique_ptr<IBackendRunner> RunnerFactory::create_for_emulator(
     const std::string& emulator_type) {
     if (core::ProfileFilter::is_native_linux_backend(emulator_type)) {
-        return std::make_unique<ElfLoader2Runner>();
+        return std::make_unique<StandaloneLinuxRunner>();
     }
-    return std::make_unique<TeknoParrotCliRunner>();
+    return std::make_unique<StandaloneWindowsRunner>();
 }
 
 } // namespace parrotlichii::backend
