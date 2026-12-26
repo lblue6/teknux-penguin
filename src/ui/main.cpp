@@ -9,6 +9,71 @@
 #include <QSplashScreen>
 #include <QString>
 #include <QTimer>
+#include <filesystem>
+#include <vector>
+
+namespace {
+
+/// Checks whether `dir` looks like a valid TeknoParrotUi installation folder.
+bool has_game_profiles(const std::filesystem::path& dir) {
+    std::error_code ec;
+    return !dir.empty() && std::filesystem::is_directory(dir / "GameProfiles", ec);
+}
+
+/// Discovers TeknoParrotUi automatically next to the AppImage or in common
+/// Steam Deck locations so users do not need Launch Options.
+QString detect_teknoparrot_root() {
+    namespace fs = std::filesystem;
+
+    // 1. Explicit env var takes highest priority.
+    const QString env_root = qEnvironmentVariable("TEKNOPARROT_ROOT");
+    if (!env_root.isEmpty() && has_game_profiles(env_root.toStdString())) {
+        return env_root;
+    }
+
+    // 2. Saved user preference from "Set BIOS / TP Folder...".
+    const auto saved = parrotlichii::core::AppSettings::load(
+        parrotlichii::steamos::XdgPaths::config_dir() / "settings.ini");
+    if (!saved.teknoparrot_root.empty() && has_game_profiles(saved.teknoparrot_root)) {
+        return QString::fromStdString(saved.teknoparrot_root);
+    }
+
+    // 3. Probe directories next to the .AppImage, executable, and common Deck paths.
+    std::vector<fs::path> search_bases;
+    const QString appimage_path = qEnvironmentVariable("APPIMAGE");
+    if (!appimage_path.isEmpty()) {
+        search_bases.push_back(fs::path(appimage_path.toStdString()).parent_path());
+    }
+    search_bases.push_back(fs::path(QApplication::applicationDirPath().toStdString()));
+
+    const QString home = qEnvironmentVariable("HOME");
+    if (!home.isEmpty()) {
+        const fs::path h(home.toStdString());
+        search_bases.push_back(h / "TeknuxPenguin");
+        search_bases.push_back(h / "Desktop");
+        search_bases.push_back(h / "Downloads");
+        search_bases.push_back(h);
+    }
+
+    std::error_code ec;
+    for (const auto& base : search_bases) {
+        if (!fs::is_directory(base, ec)) {
+            continue;
+        }
+        if (has_game_profiles(base)) {
+            return QString::fromStdString(base.string());
+        }
+        for (const auto& entry : fs::directory_iterator(base, fs::directory_options::skip_permission_denied, ec)) {
+            if (entry.is_directory(ec) && has_game_profiles(entry.path())) {
+                return QString::fromStdString(entry.path().string());
+            }
+        }
+    }
+
+    return env_root.isEmpty() ? QApplication::applicationDirPath() : env_root;
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
@@ -34,17 +99,7 @@ int main(int argc, char* argv[]) {
         QColor("#F2F6FA"));
     app.processEvents();
 
-    QString tp_root = qEnvironmentVariable("TEKNOPARROT_ROOT");
-    if (tp_root.isEmpty()) {
-        const auto saved = parrotlichii::core::AppSettings::load(
-            parrotlichii::steamos::XdgPaths::config_dir() / "settings.ini");
-        if (!saved.teknoparrot_root.empty()) {
-            tp_root = QString::fromStdString(saved.teknoparrot_root);
-        } else {
-            tp_root = QApplication::applicationDirPath();
-        }
-    }
-
+    const QString tp_root = detect_teknoparrot_root();
     parrotlichii::ui::MainWindow window(tp_root, deck_mode);
 
     // Keep the splash screen visible briefly for a smooth SteamOS launch feel

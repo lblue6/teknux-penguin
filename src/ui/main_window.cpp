@@ -51,7 +51,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     // Left Sidebar (Lichii-inspired navigation)
     auto* sidebar = new QFrame(central);
     sidebar->setObjectName("Sidebar");
-    sidebar->setFixedWidth(steam_deck_mode ? 210 : 230);
+    sidebar->setFixedWidth(steam_deck_mode ? 200 : 220);
     auto* side_layout = new QVBoxLayout(sidebar);
     side_layout->setContentsMargins(12, 14, 12, 14);
     side_layout->setSpacing(10);
@@ -227,6 +227,12 @@ void MainWindow::load_library() {
         steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
     apply_filters();
 
+    if (all_games_.empty()) {
+        status_label_->setText(
+            "No GameProfiles loaded — click 'Set BIOS / TP Folder...' and pick your TeknoParrotUi folder");
+        return;
+    }
+
     const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
     const QString udev_state = steamos::UdevChecker::is_input_rule_installed() ? "udev: OK" : "udev: missing";
     status_label_->setText(QString("%1 compatible games (%2 cached)  |  %3  |  %4")
@@ -302,6 +308,16 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::open_game_file(const QString& file_path) {
+    if (all_games_.empty()) {
+        QMessageBox::warning(
+            this,
+            "TeknoParrot Folder Not Set",
+            "No TeknoParrot GameProfiles are loaded yet.\n\n"
+            "Click 'Set BIOS / TP Folder...' in the left sidebar and select your "
+            "'TeknoParrotUi-2.0.0.196-linux-x64' folder first.");
+        return;
+    }
+
     core::LibraryScanner scanner(teknoparrot_root_.toStdString());
     const auto matched_idx = scanner.match_game_source(all_games_, file_path.toStdString());
     if (!matched_idx.has_value()) {

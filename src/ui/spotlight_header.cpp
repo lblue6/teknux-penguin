@@ -30,6 +30,7 @@ SpotlightHeader::SpotlightHeader(QWidget* parent)
 
     amd_badge_ = new QLabel("AMD: UNKNOWN", this);
     amd_badge_->setAlignment(Qt::AlignRight | Qt::AlignTop);
+    amd_badge_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
 
     text_col->addWidget(title_label_);
     text_col->addWidget(subtitle_label_);
