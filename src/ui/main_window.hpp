@@ -3,6 +3,7 @@
 #include "core/app_settings.hpp"
 #include "core/game_entry.hpp"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -47,6 +48,7 @@ private:
     SpotlightHeader* spotlight_ = nullptr;
     QLineEdit* search_box_ = nullptr;
     QComboBox* runner_filter_ = nullptr;
+    QCheckBox* direct_wine_toggle_ = nullptr;
     QTableWidget* game_table_ = nullptr;
     QLabel* status_label_ = nullptr;
 };

@@ -11,6 +11,7 @@ struct AppSettings {
     std::string teknoparrot_root;
     std::string bios_dir;
     std::string last_games_dir;
+    bool prefer_direct_wine = false;
 
     /// Saves settings atomically to a key=value file.
     bool save(const std::string& file_path) const;

@@ -112,8 +112,13 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     runner_filter_ = new QComboBox(toolbar);
     runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools", "cxbxr"});
 
+    direct_wine_toggle_ = new QCheckBox("Direct Proton/Wine", toolbar);
+    direct_wine_toggle_->setChecked(settings_.prefer_direct_wine);
+    direct_wine_toggle_->setToolTip("Launch Windows arcade executables directly via Proton/Wine without opening TeknoParrotUi");
+
     tool_layout->addWidget(search_box_, 1);
     tool_layout->addWidget(runner_filter_);
+    tool_layout->addWidget(direct_wine_toggle_);
 
     game_table_ = new QTableWidget(central);
     game_table_->setColumnCount(5);
@@ -137,6 +142,13 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     connect(sidebar_nav_, &QListWidget::currentRowChanged, this, [this](int) { apply_filters(); });
     connect(search_box_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filters(); });
     connect(runner_filter_, &QComboBox::currentTextChanged, this, [this](const QString&) { apply_filters(); });
+    connect(direct_wine_toggle_, &QCheckBox::toggled, this, [this](bool checked) {
+        settings_.prefer_direct_wine = checked;
+        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
+        status_label_->setText(checked
+            ? "Launch mode: Direct Proton/Wine (standalone)"
+            : "Launch mode: TeknoParrotUi backend");
+    });
 
     connect(game_table_, &QTableWidget::currentCellChanged, this,
         [this](int row, int, int, int) {
@@ -372,6 +384,7 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     req.game = *game;
     req.teknoparrot_root = teknoparrot_root_.toStdString();
     req.test_menu = test_menu;
+    req.prefer_direct_wine = settings_.prefer_direct_wine;
     req.use_gamescope = steam_deck_mode_;
     req.use_mangohud = steam_deck_mode_;
 
@@ -399,6 +412,9 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     if (!started) {
         QMessageBox::warning(this, "Launch Failed",
             QString("Could not start:\n%1 %2").arg(QString::fromStdString(cmd.program), qt_args.join(' ')));
+    } else {
+        status_label_->setText(QString("Launched %1 via %2")
+            .arg(QString::fromStdString(game->display_name), QString::fromStdString(cmd.runner_name)));
     }
 }
 
