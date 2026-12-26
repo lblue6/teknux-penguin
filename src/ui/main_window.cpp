@@ -391,27 +391,52 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
         qt_args.push_back(QString::fromStdString(arg));
     }
 
-    QProcess process;
-    process.setProgram(QString::fromStdString(cmd.program));
-    process.setArguments(qt_args);
-    process.setWorkingDirectory(QString::fromStdString(cmd.working_directory));
+    const std::filesystem::path log_dir = steamos::XdgPaths::data_dir() / "logs";
+    std::error_code log_ec;
+    std::filesystem::create_directories(log_dir, log_ec);
+    const std::string log_file = (log_dir / (game->id + ".log")).string();
+
+    auto* process = new QProcess(this);
+    process->setProgram(QString::fromStdString(cmd.program));
+    process->setArguments(qt_args);
+    process->setWorkingDirectory(QString::fromStdString(cmd.working_directory));
+    process->setStandardOutputFile(QString::fromStdString(log_file));
+    process->setStandardErrorFile(QString::fromStdString(log_file), QIODevice::Append);
 
     if (!cmd.environment.empty()) {
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         for (const auto& [k, v] : cmd.environment) {
             env.insert(QString::fromStdString(k), QString::fromStdString(v));
         }
-        process.setProcessEnvironment(env);
+        process->setProcessEnvironment(env);
     }
 
-    const bool started = process.startDetached();
+    const QString game_title = QString::fromStdString(game->display_name);
+    const QString runner_name = QString::fromStdString(cmd.runner_name);
+    const QString qt_log_file = QString::fromStdString(log_file);
+
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this, process, game_title, qt_log_file](int exit_code, QProcess::ExitStatus) {
+            if (exit_code != 0) {
+                status_label_->setText(QString("%1 exited (code %2) — log: %3")
+                    .arg(game_title).arg(exit_code).arg(qt_log_file));
+            } else {
+                status_label_->setText(QString("%1 closed cleanly").arg(game_title));
+            }
+            process->deleteLater();
+        });
+
+    process->start();
+    const bool started = process->waitForStarted(3000);
 
     if (!started) {
+        process->deleteLater();
         QMessageBox::warning(this, "Launch Failed",
-            QString("Could not start:\n%1 %2").arg(QString::fromStdString(cmd.program), qt_args.join(' ')));
+            QString("Could not start:\n%1 %2\n\nLog: %3")
+                .arg(QString::fromStdString(cmd.program), qt_args.join(' '), qt_log_file));
     } else {
-        status_label_->setText(QString("Launched %1 via %2")
-            .arg(QString::fromStdString(game->display_name), QString::fromStdString(cmd.runner_name)));
+        status_label_->setText(QString("Running %1 via %2 (log: %3)")
+            .arg(game_title, runner_name, qt_log_file));
     }
 }
 

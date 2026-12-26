@@ -3,6 +3,7 @@
 #include "backend/wine_locator.hpp"
 #include "core/profile_filter.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 
 namespace parrotlichii::backend {
@@ -71,8 +72,18 @@ public:
         cmd.runner_name = "Teknux Direct (" + runtime.display_name + ")";
 
         const std::string prefix = WineLocator::prefix_for_game(request.game.id);
+        std::error_code ec;
+        std::filesystem::create_directories(prefix, ec);
+
         if (runtime.is_proton) {
             cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
+            const char* home = std::getenv("HOME");
+            const std::string steam_dir = (home && home[0] != '\0')
+                ? (std::filesystem::path(home) / ".local/share/Steam").string()
+                : "";
+            if (!steam_dir.empty()) {
+                cmd.environment.emplace_back("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_dir);
+            }
             cmd.arguments.push_back("run");
         } else {
             cmd.environment.emplace_back("WINEPREFIX", prefix);
