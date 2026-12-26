@@ -2,7 +2,9 @@
 
 #include "ui/theme.hpp"
 
+#include <QFont>
 #include <QHBoxLayout>
+#include <QSizePolicy>
 #include <QVBoxLayout>
 
 namespace parrotlichii::ui {
