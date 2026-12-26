@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <variant>
 
@@ -14,15 +15,30 @@ using JsonObject = std::unordered_map<std::string, JsonValue>;
 using JsonArray = std::vector<JsonValue>;
 
 struct JsonValue {
-    using Storage = std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject>;
+    // Wrap recursive containers in shared_ptr so JsonValue stays complete and
+    // copyable on GCC 11 / libstdc++ (std::unordered_map requires complete types
+    // inside std::variant trait evaluation).
+    using Storage = std::variant<
+        std::nullptr_t,
+        bool,
+        double,
+        std::string,
+        std::shared_ptr<JsonArray>,
+        std::shared_ptr<JsonObject>>;
     Storage data = nullptr;
 
-    [[nodiscard]] bool is_object() const { return std::holds_alternative<JsonObject>(data); }
-    [[nodiscard]] bool is_array() const { return std::holds_alternative<JsonArray>(data); }
+    [[nodiscard]] bool is_object() const {
+        return std::holds_alternative<std::shared_ptr<JsonObject>>(data) &&
+               std::get<std::shared_ptr<JsonObject>>(data) != nullptr;
+    }
+    [[nodiscard]] bool is_array() const {
+        return std::holds_alternative<std::shared_ptr<JsonArray>>(data) &&
+               std::get<std::shared_ptr<JsonArray>>(data) != nullptr;
+    }
     [[nodiscard]] bool is_string() const { return std::holds_alternative<std::string>(data); }
 
-    [[nodiscard]] const JsonObject& as_object() const { return std::get<JsonObject>(data); }
-    [[nodiscard]] const JsonArray& as_array() const { return std::get<JsonArray>(data); }
+    [[nodiscard]] const JsonObject& as_object() const { return *std::get<std::shared_ptr<JsonObject>>(data); }
+    [[nodiscard]] const JsonArray& as_array() const { return *std::get<std::shared_ptr<JsonArray>>(data); }
     [[nodiscard]] const std::string& as_string() const { return std::get<std::string>(data); }
 
     [[nodiscard]] std::string string_or(const std::string& key, const std::string& fallback = "") const {
@@ -156,7 +172,7 @@ private:
 
     bool parse_array(JsonValue& out) {
         ++pos_; // skip '['
-        JsonArray arr;
+        auto arr = std::make_shared<JsonArray>();
         skip_ws();
         if (pos_ < text_.size() && text_[pos_] == ']') {
             ++pos_;
@@ -166,7 +182,7 @@ private:
         while (pos_ < text_.size()) {
             JsonValue elem;
             if (!parse_value(elem)) return false;
-            arr.push_back(std::move(elem));
+            arr->push_back(std::move(elem));
             skip_ws();
             if (pos_ < text_.size() && text_[pos_] == ',') {
                 ++pos_;
@@ -184,7 +200,7 @@ private:
 
     bool parse_object(JsonValue& out) {
         ++pos_; // skip '{'
-        JsonObject obj;
+        auto obj = std::make_shared<JsonObject>();
         skip_ws();
         if (pos_ < text_.size() && text_[pos_] == '}') {
             ++pos_;
@@ -200,7 +216,7 @@ private:
             ++pos_;
             JsonValue val;
             if (!parse_value(val)) return false;
-            obj.emplace(std::move(key), std::move(val));
+            obj->emplace(std::move(key), std::move(val));
             skip_ws();
             if (pos_ < text_.size() && text_[pos_] == ',') {
                 ++pos_;
