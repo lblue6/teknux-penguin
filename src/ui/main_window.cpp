@@ -33,7 +33,7 @@ MainWindow::MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QW
     setAcceptDrops(true);
     resize(steam_deck_mode_ ? 1280 : 1440, steam_deck_mode_ ? 800 : 860);
 
-    settings_ = core::AppSettings::load(steamos::XdgPaths::config_dir() / "settings.ini");
+    settings_ = core::AppSettings::load((steamos::XdgPaths::config_dir() / "settings.ini").string());
     if (!teknoparrot_root_.isEmpty()) {
         settings_.teknoparrot_root = teknoparrot_root_.toStdString();
     }
@@ -193,7 +193,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
             std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "fpr21042_m29w160et.bin")) {
             settings_.bios_dir = dir.toStdString();
         }
-        settings_.save(steamos::XdgPaths::config_dir() / "settings.ini");
+        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
 
         core::LibraryScanner scanner(teknoparrot_root_.toStdString());
         const size_t found = scanner.scan_game_directories(all_games_, {dir.toStdString()});
@@ -215,7 +215,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
             settings_.teknoparrot_root = dir.toStdString();
         }
         settings_.bios_dir = dir.toStdString();
-        settings_.save(steamos::XdgPaths::config_dir() / "settings.ini");
+        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
         load_library();
     });
 }

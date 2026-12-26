@@ -33,7 +33,7 @@ QString detect_teknoparrot_root() {
 
     // 2. Saved user preference from "Set BIOS / TP Folder...".
     const auto saved = parrotlichii::core::AppSettings::load(
-        parrotlichii::steamos::XdgPaths::config_dir() / "settings.ini");
+        (parrotlichii::steamos::XdgPaths::config_dir() / "settings.ini").string());
     if (!saved.teknoparrot_root.empty() && has_game_profiles(saved.teknoparrot_root)) {
         return QString::fromStdString(saved.teknoparrot_root);
     }

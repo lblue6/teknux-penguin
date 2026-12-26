@@ -1,5 +1,6 @@
 #include "core/app_settings.hpp"
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -31,13 +32,14 @@ bool dir_has_chihiro_bios(const std::filesystem::path& base) {
 
 } // namespace
 
-bool AppSettings::save(const std::filesystem::path& file_path) const {
+bool AppSettings::save(const std::string& file_path) const {
+    const std::filesystem::path target(file_path);
     std::error_code ec;
-    if (file_path.has_parent_path()) {
-        std::filesystem::create_directories(file_path.parent_path(), ec);
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
     }
 
-    const auto tmp_file = file_path.string() + ".tmp";
+    const std::string tmp_file = file_path + ".tmp";
     std::ofstream out(tmp_file, std::ios::trunc);
     if (!out.is_open()) {
         return false;
@@ -52,7 +54,7 @@ bool AppSettings::save(const std::filesystem::path& file_path) const {
         return false;
     }
 
-    std::filesystem::rename(tmp_file, file_path, ec);
+    std::filesystem::rename(tmp_file, target, ec);
     if (ec) {
         std::filesystem::remove(tmp_file, ec);
         return false;
@@ -60,7 +62,7 @@ bool AppSettings::save(const std::filesystem::path& file_path) const {
     return true;
 }
 
-AppSettings AppSettings::load(const std::filesystem::path& file_path) {
+AppSettings AppSettings::load(const std::string& file_path) {
     AppSettings settings;
     std::ifstream in(file_path);
     if (!in.is_open()) {
