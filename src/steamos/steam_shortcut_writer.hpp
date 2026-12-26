@@ -2,6 +2,7 @@
 
 #include "core/game_entry.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>

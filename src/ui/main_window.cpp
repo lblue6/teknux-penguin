@@ -20,6 +20,7 @@
 #include <QStatusBar>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <filesystem>
 
 namespace parrotlichii::ui {
 

@@ -1,5 +1,6 @@
 #include "steamos/steam_shortcut_writer.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
