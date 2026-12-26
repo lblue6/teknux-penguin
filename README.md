@@ -56,6 +56,7 @@ All 15 SEGA Chihiro arcade profiles included in Teknux Penguin are rated **`AMD 
 2. Open **Teknux Penguin** and click **`Set BIOS / TP Folder...`** (or select the shared folder with **`Scan Games Folder`**).
 3. Confirm the bottom status bar shows **`BIOS: OK`**.
 4. Select any Chihiro title under **`SEGA Chihiro (cxbxr)`** in the sidebar and click **Play**.
+5. Download the Required files: https://retrovault.ch/rom/cxbxr-bios-firmware-for-sega-chihiro
 
 ## Build on Linux / SteamOS
 ```bash
