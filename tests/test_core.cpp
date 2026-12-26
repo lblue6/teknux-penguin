@@ -20,6 +20,7 @@ int main(int argc, char* argv[]) {
     assert(core::ProfileFilter::is_supported_emulator_type("ElfLdr2"));
     assert(core::ProfileFilter::is_supported_emulator_type("Lindbergh"));
     assert(core::ProfileFilter::is_supported_emulator_type("SegaTools"));
+    assert(core::ProfileFilter::is_supported_emulator_type("cxbxr"));
     assert(!core::ProfileFilter::is_supported_emulator_type("TeknoCPS"));
     assert(!core::ProfileFilter::is_supported_emulator_type("TeknoNaomi"));
     assert(!core::ProfileFilter::is_supported_emulator_type("TeknoMVS"));
@@ -119,17 +120,20 @@ int main(int argc, char* argv[]) {
         size_t elf_count = 0;
         size_t lind_count = 0;
         size_t st_count = 0;
+        size_t cxbxr_count = 0;
         for (const auto& g : games) {
             if (g.amd == core::GpuCompat::Ok) ++ok_amd;
             if (g.emulator_type == "TeknoParrot") ++tp_count;
             else if (g.emulator_type == "ElfLdr2") ++elf_count;
             else if (g.emulator_type == "Lindbergh") ++lind_count;
             else if (g.emulator_type == "SegaTools") ++st_count;
+            else if (g.emulator_type == "cxbxr") ++cxbxr_count;
         }
         std::cout << "  TeknoParrot=" << tp_count
                   << " ElfLdr2=" << elf_count
                   << " Lindbergh=" << lind_count
                   << " SegaTools=" << st_count
+                  << " cxbxr=" << cxbxr_count
                   << " | AMD OK=" << ok_amd << "\n";
 
         // Plug-and-play single-file matching (case-insensitive for Linux compatibility)

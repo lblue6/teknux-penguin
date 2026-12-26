@@ -49,6 +49,13 @@ public:
         std::vector<GameEntry>& games,
         const std::filesystem::path& executable_path) const;
 
+    /// Matches a game folder or .zip archive against catalog hints, required
+    /// executables, and XML ExecutableName entries. Reads only the .zip central
+    /// directory (zero extraction needed) for instant matching.
+    [[nodiscard]] std::optional<size_t> match_game_source(
+        std::vector<GameEntry>& games,
+        const std::filesystem::path& source_path) const;
+
 private:
     std::filesystem::path root_;
 };

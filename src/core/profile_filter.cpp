@@ -6,13 +6,14 @@
 namespace parrotlichii::core {
 
 bool ProfileFilter::is_supported_emulator_type(const std::string& emulator_type) {
-    // Strictly allow all TeknoParrot-native arcade PC/Linux runners while
-    // keeping MAME, CPS, NAOMI, S11, MVS, PCSX2x6, Dolphin, RPCS3, etc. out.
-    constexpr std::array<std::string_view, 4> kSupportedTypes = {
+    // Strictly allow all TeknoParrot-native arcade PC/Linux runners plus
+    // SEGA Chihiro (cxbxr, 15 AMD-OK titles) while keeping MAME/CPS/NAOMI/MVS out.
+    constexpr std::array<std::string_view, 5> kSupportedTypes = {
         "TeknoParrot",
         "ElfLdr2",
         "Lindbergh",
-        "SegaTools"
+        "SegaTools",
+        "cxbxr"
     };
 
     for (const auto supported : kSupportedTypes) {

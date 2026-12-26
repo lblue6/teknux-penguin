@@ -99,7 +99,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (!open_file.empty()) {
-        const auto match = scanner.match_executable_file(games, open_file);
+        const auto match = scanner.match_game_source(games, open_file);
         if (!match.has_value()) {
             std::cerr << "No matching TeknoParrot profile found for: " << open_file << "\n";
             return 3;

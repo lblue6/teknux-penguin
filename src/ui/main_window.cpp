@@ -62,11 +62,12 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         "All Compatible Games",
         "AMD OK (SteamOS Ready)",
         "Native Linux (ElfLdr2)",
+        "SEGA Chihiro (cxbxr)",
         "Light Gun / Shooter"
     });
     sidebar_nav_->setCurrentRow(0);
 
-    auto* open_file_btn = new QPushButton("Open Game File...", sidebar);
+    auto* open_file_btn = new QPushButton("Open Game File / ZIP...", sidebar);
     open_file_btn->setObjectName("PlayButton");
 
     auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
@@ -95,7 +96,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     search_box_->setPlaceholderText("Search title, platform, or genre...");
 
     runner_filter_ = new QComboBox(toolbar);
-    runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools"});
+    runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools", "cxbxr"});
 
     tool_layout->addWidget(search_box_, 1);
     tool_layout->addWidget(runner_filter_);
@@ -164,9 +165,9 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     connect(open_file_btn, &QPushButton::clicked, this, [this]() {
         const QString file = QFileDialog::getOpenFileName(
             this,
-            "Select Game Executable",
+            "Select Game Executable or ZIP Archive",
             QString(),
-            "Arcade Executables (*.exe *.elf);;All Files (*)");
+            "Arcade Games (*.exe *.elf *.zip);;All Files (*)");
         if (!file.isEmpty()) {
             open_game_file(file);
         }
@@ -208,7 +209,8 @@ void MainWindow::apply_filters() {
 
         if (nav_row == 1 && g.amd != core::GpuCompat::Ok) continue;
         if (nav_row == 2 && g.emulator_type != "ElfLdr2" && g.emulator_type != "Lindbergh") continue;
-        if (nav_row == 3 && !g.gun_game) continue;
+        if (nav_row == 3 && g.emulator_type != "cxbxr") continue;
+        if (nav_row == 4 && !g.gun_game) continue;
 
         if (runner != "All Runners" && QString::fromStdString(g.emulator_type) != runner) continue;
 
@@ -266,12 +268,12 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::open_game_file(const QString& file_path) {
     core::LibraryScanner scanner(teknoparrot_root_.toStdString());
-    const auto matched_idx = scanner.match_executable_file(all_games_, file_path.toStdString());
+    const auto matched_idx = scanner.match_game_source(all_games_, file_path.toStdString());
     if (!matched_idx.has_value()) {
         QMessageBox::warning(
             this,
             "Game Not Recognized",
-            QString("Could not match '%1' to a TeknoParrot profile.\nTry selecting the game's folder with 'Scan Games Folder'.")
+            QString("Could not match '%1' to a compatible profile.\nSupports .exe, .elf, .zip archives, and game folders.")
                 .arg(file_path));
         return;
     }

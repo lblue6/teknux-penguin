@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <fstream>
 #include <unordered_map>
 
 namespace parrotlichii::core {
@@ -59,6 +61,95 @@ std::vector<std::string> split_semicolon(const std::string& input) {
         start = sep + 1;
     }
     return parts;
+}
+
+/// Normalizes a title/folder/zip name by keeping only lowercase alphanumeric chars.
+std::string normalize_key(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (unsigned char ch : input) {
+        if (std::isalnum(ch)) {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+        }
+    }
+    return out;
+}
+
+/// Reads entry filenames from a .zip archive's central directory without
+/// extracting any data (instant even for multi-GB arcade dumps).
+std::vector<std::string> list_zip_entry_names(const std::filesystem::path& zip_path) {
+    std::vector<std::string> names;
+    std::ifstream file(zip_path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        return names;
+    }
+
+    const std::streamoff file_size = file.tellg();
+    if (file_size < 22) {
+        return names;
+    }
+
+    const std::streamoff search_len = std::min<std::streamoff>(file_size, 65557);
+    std::vector<uint8_t> tail(static_cast<size_t>(search_len));
+    file.seekg(file_size - search_len);
+    file.read(reinterpret_cast<char*>(tail.data()), search_len);
+
+    // Find End of Central Directory signature (0x06054b50)
+    int64_t eocd_pos = -1;
+    for (int64_t i = static_cast<int64_t>(tail.size()) - 22; i >= 0; --i) {
+        if (tail[static_cast<size_t>(i)] == 0x50 &&
+            tail[static_cast<size_t>(i + 1)] == 0x4b &&
+            tail[static_cast<size_t>(i + 2)] == 0x05 &&
+            tail[static_cast<size_t>(i + 3)] == 0x06) {
+            eocd_pos = i;
+            break;
+        }
+    }
+    if (eocd_pos < 0) {
+        return names;
+    }
+
+    auto read_u16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0] | (p[1] << 8));
+    };
+    auto read_u32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+
+    const uint8_t* eocd = tail.data() + eocd_pos;
+    const uint16_t entry_count = read_u16(eocd + 10);
+    const uint32_t cd_offset = read_u32(eocd + 16);
+    if (static_cast<std::streamoff>(cd_offset) >= file_size) {
+        return names;
+    }
+
+    file.seekg(static_cast<std::streamoff>(cd_offset));
+    names.reserve(entry_count);
+    for (uint16_t i = 0; i < entry_count; ++i) {
+        uint8_t header[46];
+        if (!file.read(reinterpret_cast<char*>(header), sizeof(header))) {
+            break;
+        }
+        if (header[0] != 0x50 || header[1] != 0x4b ||
+            header[2] != 0x01 || header[3] != 0x02) {
+            break;
+        }
+        const uint16_t name_len = read_u16(header + 28);
+        const uint16_t extra_len = read_u16(header + 30);
+        const uint16_t comment_len = read_u16(header + 32);
+
+        std::string entry_name(name_len, '\0');
+        if (name_len > 0) {
+            file.read(entry_name.data(), name_len);
+            names.push_back(std::move(entry_name));
+        }
+        file.seekg(static_cast<std::streamoff>(extra_len + comment_len), std::ios::cur);
+    }
+
+    return names;
 }
 
 } // namespace
@@ -230,6 +321,93 @@ std::optional<size_t> LibraryScanner::match_executable_file(
     }
 
     return std::nullopt;
+}
+
+std::optional<size_t> LibraryScanner::match_game_source(
+    std::vector<GameEntry>& games,
+    const std::filesystem::path& source_path) const {
+    std::error_code ec;
+    const std::string ext = to_lower(source_path.extension().string());
+
+    // Case 1: User picked a .zip archive directly
+    if (ext == ".zip" && std::filesystem::is_regular_file(source_path, ec)) {
+        const auto entries = list_zip_entry_names(source_path);
+        for (const auto& entry_name : entries) {
+            const std::string base = to_lower(
+                std::filesystem::path(entry_name).filename().string());
+            if (base.empty()) {
+                continue;
+            }
+            if (auto idx = match_executable_file(games, std::filesystem::path(base))) {
+                games[*idx].detected_executable_path = source_path.string();
+                games[*idx].detected_root_dir = source_path.parent_path().string();
+                return idx;
+            }
+        }
+        // Fallback: match zip stem against catalog directoryHints / display_name
+        const std::string norm_stem = normalize_key(source_path.stem().string());
+        for (size_t i = 0; i < games.size(); ++i) {
+            for (const auto& variant : games[i].catalog_variants) {
+                for (const auto& hint : variant.directory_hints) {
+                    if (!hint.empty() && normalize_key(hint) == norm_stem) {
+                        games[i].is_installed = true;
+                        games[i].detected_executable_path = source_path.string();
+                        games[i].detected_root_dir = source_path.parent_path().string();
+                        return i;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Case 2: User picked a game folder directly (e.g., "Contra - Evolution (2011-01-18)[Konami PC][TP]")
+    if (std::filesystem::is_directory(source_path, ec)) {
+        // First try strict catalog variant matching (executable + requiredFiles)
+        for (size_t i = 0; i < games.size(); ++i) {
+            std::filesystem::path exe_path;
+            for (const auto& variant : games[i].catalog_variants) {
+                if (variant_matches_directory(source_path, variant, exe_path)) {
+                    games[i].is_installed = true;
+                    games[i].detected_root_dir = source_path.string();
+                    games[i].detected_executable_path = exe_path.string();
+                    return i;
+                }
+            }
+        }
+        // Second try any .exe / .elf directly inside the folder or 1 level down
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                 source_path, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string entry_ext = to_lower(entry.path().extension().string());
+            if (entry_ext == ".exe" || entry_ext == ".elf") {
+                if (auto idx = match_executable_file(games, entry.path())) {
+                    games[*idx].detected_root_dir = source_path.string();
+                    return idx;
+                }
+            }
+        }
+        // Fallback: normalized folder name vs directoryHints
+        const std::string norm_dir = normalize_key(source_path.filename().string());
+        for (size_t i = 0; i < games.size(); ++i) {
+            for (const auto& variant : games[i].catalog_variants) {
+                for (const auto& hint : variant.directory_hints) {
+                    if (!hint.empty() && normalize_key(hint) == norm_dir) {
+                        games[i].is_installed = true;
+                        games[i].detected_root_dir = source_path.string();
+                        games[i].detected_executable_path = source_path.string();
+                        return i;
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Case 3: Direct executable (.exe / .elf)
+    return match_executable_file(games, source_path);
 }
 
 } // namespace parrotlichii::core
