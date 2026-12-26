@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/app_settings.hpp"
 #include "core/game_entry.hpp"
 
 #include <QComboBox>
@@ -38,6 +39,7 @@ private:
 
     QString teknoparrot_root_;
     bool steam_deck_mode_ = false;
+    core::AppSettings settings_;
     std::vector<core::GameEntry> all_games_;
     std::vector<size_t> filtered_indices_;
 

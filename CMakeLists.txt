@@ -22,6 +22,7 @@ add_library(parrotlichii_core STATIC
     src/core/json_metadata_parser.cpp
     src/core/library_scanner.cpp
     src/core/library_cache.cpp
+    src/core/app_settings.cpp
     src/backend/runner_factory.cpp
     src/steamos/xdg_paths.cpp
     src/steamos/udev_checker.cpp

@@ -1,6 +1,7 @@
 #include "ui/main_window.hpp"
 
 #include "backend/runner_factory.hpp"
+#include "core/app_settings.hpp"
 #include "core/library_cache.hpp"
 #include "core/library_scanner.hpp"
 #include "steamos/steam_shortcut_writer.hpp"
@@ -31,6 +32,11 @@ MainWindow::MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QW
     setWindowTitle("Teknux Penguin — TeknoParrot for Linux & SteamOS");
     setAcceptDrops(true);
     resize(steam_deck_mode_ ? 1280 : 1440, steam_deck_mode_ ? 800 : 860);
+
+    settings_ = core::AppSettings::load(steamos::XdgPaths::config_dir() / "settings.ini");
+    if (!teknoparrot_root_.isEmpty()) {
+        settings_.teknoparrot_root = teknoparrot_root_.toStdString();
+    }
 
     setup_ui(steam_deck_mode_);
     load_library();
@@ -73,12 +79,15 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
     scan_btn->setObjectName("SteamButton");
 
+    auto* bios_btn = new QPushButton("Set BIOS / TP Folder...", sidebar);
+
     side_layout->addWidget(brand_title);
     side_layout->addWidget(brand_sub);
     side_layout->addSpacing(6);
     side_layout->addWidget(sidebar_nav_, 1);
     side_layout->addWidget(open_file_btn);
     side_layout->addWidget(scan_btn);
+    side_layout->addWidget(bios_btn);
 
     // Main Content Area
     auto* content_layout = new QVBoxLayout();
@@ -174,15 +183,40 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     });
 
     connect(scan_btn, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(this, "Select Arcade Games Directory");
+        const QString dir = QFileDialog::getExistingDirectory(
+            this, "Select Games Folder (may also contain BIOS / EmuMediaBoard)");
         if (dir.isEmpty()) {
             return;
         }
+        settings_.last_games_dir = dir.toStdString();
+        if (std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "EmuMediaBoard") ||
+            std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "fpr21042_m29w160et.bin")) {
+            settings_.bios_dir = dir.toStdString();
+        }
+        settings_.save(steamos::XdgPaths::config_dir() / "settings.ini");
+
         core::LibraryScanner scanner(teknoparrot_root_.toStdString());
         const size_t found = scanner.scan_game_directories(all_games_, {dir.toStdString()});
         core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
-        status_label_->setText(QString("Matched %1 installed game(s) — cache saved").arg(found));
+        const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
+        status_label_->setText(QString("Matched %1 installed game(s)  |  %2").arg(found).arg(bios_state));
         apply_filters();
+    });
+
+    connect(bios_btn, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(
+            this, "Select BIOS (EmuMediaBoard) or TeknoParrotUi Folder");
+        if (dir.isEmpty()) {
+            return;
+        }
+        const std::filesystem::path chosen(dir.toStdString());
+        if (std::filesystem::exists(chosen / "GameProfiles")) {
+            teknoparrot_root_ = dir;
+            settings_.teknoparrot_root = dir.toStdString();
+        }
+        settings_.bios_dir = dir.toStdString();
+        settings_.save(steamos::XdgPaths::config_dir() / "settings.ini");
+        load_library();
     });
 }
 
@@ -193,9 +227,10 @@ void MainWindow::load_library() {
         steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
     apply_filters();
 
+    const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
     const QString udev_state = steamos::UdevChecker::is_input_rule_installed() ? "udev: OK" : "udev: missing";
-    status_label_->setText(QString("%1 compatible games (%2 cached)  |  %3")
-        .arg(all_games_.size()).arg(restored).arg(udev_state));
+    status_label_->setText(QString("%1 compatible games (%2 cached)  |  %3  |  %4")
+        .arg(all_games_.size()).arg(restored).arg(bios_state).arg(udev_state));
 }
 
 void MainWindow::apply_filters() {

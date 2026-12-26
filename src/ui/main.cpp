@@ -1,3 +1,4 @@
+#include "core/app_settings.hpp"
 #include "steamos/xdg_paths.hpp"
 #include "ui/main_window.hpp"
 #include "ui/theme.hpp"
@@ -35,7 +36,13 @@ int main(int argc, char* argv[]) {
 
     QString tp_root = qEnvironmentVariable("TEKNOPARROT_ROOT");
     if (tp_root.isEmpty()) {
-        tp_root = QApplication::applicationDirPath();
+        const auto saved = parrotlichii::core::AppSettings::load(
+            parrotlichii::steamos::XdgPaths::config_dir() / "settings.ini");
+        if (!saved.teknoparrot_root.empty()) {
+            tp_root = QString::fromStdString(saved.teknoparrot_root);
+        } else {
+            tp_root = QApplication::applicationDirPath();
+        }
     }
 
     parrotlichii::ui::MainWindow window(tp_root, deck_mode);
