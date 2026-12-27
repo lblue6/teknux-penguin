@@ -29,7 +29,7 @@ jobs:
             shims/contra/libacio_shim.cpp \
             shims/contra/libacio.def \
             -o shims/contra/build/libacio.dll \
-            -static-libgcc -static-libstdc++ -lxinput -lgdi32 -Wl,--kill-at
+            -static-libgcc -static-libstdc++ -lxinput -lgdi32 -luser32 -Wl,--kill-at
           ls -lh shims/contra/build/libacio.dll
 
       - name: Configure and build

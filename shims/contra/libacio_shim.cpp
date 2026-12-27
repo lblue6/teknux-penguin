@@ -59,10 +59,57 @@ void shim_log(const char* msg) {
 using CreateFontAFn = HFONT(WINAPI*)(
     int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCSTR);
 using SelectObjectFn = HGDIOBJ(WINAPI*)(HDC, HGDIOBJ);
+using CreateWindowExAFn = HWND(WINAPI*)(
+    DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+using SetWindowPosFn = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
 
 CreateFontAFn g_orig_CreateFontA = nullptr;
 SelectObjectFn g_orig_SelectObject = nullptr;
+CreateWindowExAFn g_orig_CreateWindowExA = nullptr;
+SetWindowPosFn g_orig_SetWindowPos = nullptr;
 int g_gdi_null_logs = 0;
+
+HWND WINAPI hook_CreateWindowExA(
+    DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle,
+    int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu,
+    HINSTANCE hInstance, LPVOID lpParam) {
+    const bool is_amcontra =
+        (lpClassName && reinterpret_cast<uintptr_t>(lpClassName) > 0xFFFF &&
+         std::strstr(lpClassName, "AMCONTRA") != nullptr);
+    if (is_amcontra && (nWidth > 1280 || nHeight > 800)) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "CreateWindowExA('%s') clamping %dx%d -> 1280x800 for Steam Deck",
+            lpWindowName ? lpWindowName : "", nWidth, nHeight);
+        shim_log(buf);
+        X = 0;
+        Y = 0;
+        nWidth = 1280;
+        nHeight = 800;
+    }
+    HWND hwnd = g_orig_CreateWindowExA(
+        dwExStyle, lpClassName, lpWindowName, dwStyle,
+        X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (is_amcontra) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "CreateWindowExA('AMCONTRA') -> hwnd=%p",
+            static_cast<void*>(hwnd));
+        shim_log(buf);
+    }
+    return hwnd;
+}
+
+BOOL WINAPI hook_SetWindowPos(
+    HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags) {
+    if (!hWnd || !IsWindow(hWnd)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "SetWindowPos skipped invalid hwnd=%p",
+            static_cast<void*>(hWnd));
+        shim_log(buf);
+        return TRUE;
+    }
+    return g_orig_SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
 
 HFONT WINAPI hook_CreateFontA(
     int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
@@ -137,10 +184,19 @@ void install_gdi_font_hooks() {
         0x0055704Cu,
         reinterpret_cast<void*>(&hook_SelectObject),
         reinterpret_cast<void**>(&g_orig_SelectObject));
+    const bool ok_cwin = patch_iat(
+        0x0055730Cu,
+        reinterpret_cast<void*>(&hook_CreateWindowExA),
+        reinterpret_cast<void**>(&g_orig_CreateWindowExA));
+    const bool ok_swp = patch_iat(
+        0x005572ECu,
+        reinterpret_cast<void*>(&hook_SetWindowPos),
+        reinterpret_cast<void**>(&g_orig_SetWindowPos));
 
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "GDI32 IAT hooks installed: CreateFontA=%d SelectObject=%d",
-        ok_font ? 1 : 0, ok_sel ? 1 : 0);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+        "IAT hooks installed: CreateFontA=%d SelectObject=%d CreateWindowExA=%d SetWindowPos=%d",
+        ok_font ? 1 : 0, ok_sel ? 1 : 0, ok_cwin ? 1 : 0, ok_swp ? 1 : 0);
     shim_log(buf);
 }
 
