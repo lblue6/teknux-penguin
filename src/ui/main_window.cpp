@@ -69,11 +69,12 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     brand_row->setSpacing(10);
 
     auto* logo_label = new QLabel(sidebar);
-    logo_label->setFixedSize(44, 44);
+    logo_label->setFixedSize(46, 46);
     logo_label->setAlignment(Qt::AlignCenter);
-    const QPixmap logo_pix(":/splash/teknux_penguin_splash.png");
+    logo_label->setStyleSheet("background: transparent;");
+    const QPixmap logo_pix(":/assets/ui/teknux_icon.png");
     if (!logo_pix.isNull()) {
-        logo_label->setPixmap(logo_pix.scaled(44, 44, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+        logo_label->setPixmap(logo_pix.scaled(46, 46, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
 
     auto* brand_text_col = new QVBoxLayout();
@@ -180,7 +181,22 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     connect(game_table_, &QTableWidget::currentCellChanged, this,
         [this](int row, int, int, int) {
             if (row >= 0 && static_cast<size_t>(row) < filtered_indices_.size()) {
-                spotlight_->set_game(all_games_[filtered_indices_[static_cast<size_t>(row)]]);
+                const auto& selected = all_games_[filtered_indices_[static_cast<size_t>(row)]];
+                spotlight_->set_game(selected);
+                if (screenshot_preview_) {
+                    if (selected.id == "Contra") {
+                        const QPixmap cover(":/assets/ui/contra_cover.png");
+                        if (!cover.isNull()) {
+                            screenshot_preview_->setPixmap(cover.scaled(
+                                screenshot_preview_->size(),
+                                Qt::KeepAspectRatio,
+                                Qt::SmoothTransformation));
+                            return;
+                        }
+                    }
+                    screenshot_preview_->clear();
+                    screenshot_preview_->setText("No Screenshot");
+                }
             }
         });
 

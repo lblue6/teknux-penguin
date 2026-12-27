@@ -2,5 +2,8 @@
     <qresource prefix="/">
         <file>assets/splash/teknux_penguin_splash.png</file>
         <file>assets/icons/teknoparrot.png</file>
+        <file>assets/ui/teknux_icon.png</file>
+        <file>assets/ui/spotlight_banner.png</file>
+        <file>assets/ui/contra_cover.png</file>
     </qresource>
 </RCC>

@@ -683,13 +683,259 @@ void poll_inputs() {
 
 volatile LONG g_input_thread_run = 1;
 
+// ---------------------------------------------------------------------------
+// Custom Teknux Penguin themed Pause / Exit modal dialog (Win32 + XInput)
+// Colors match the launcher: #0F141C bg, #151C26 card, #E01A22 red, #1BA1E2 blue.
+// ---------------------------------------------------------------------------
+namespace pause_dlg {
+
+constexpr int kWinW = 460;
+constexpr int kWinH = 220;
+constexpr int kBtnW = 160;
+constexpr int kBtnH = 44;
+
+constexpr COLORREF kBgDark   = RGB(0x0F, 0x14, 0x1C);
+constexpr COLORREF kCardBg   = RGB(0x15, 0x1C, 0x26);
+constexpr COLORREF kBorder   = RGB(0x2B, 0x35, 0x48);
+constexpr COLORREF kRed      = RGB(0xE0, 0x1A, 0x22);
+constexpr COLORREF kRedHi    = RGB(0xFF, 0x2E, 0x37);
+constexpr COLORREF kBlue     = RGB(0x1B, 0xA1, 0xE2);
+constexpr COLORREF kBlueHi   = RGB(0x38, 0xB9, 0xF7);
+constexpr COLORREF kWhite    = RGB(0xF2, 0xF6, 0xFA);
+constexpr COLORREF kMuted    = RGB(0x9F, 0xB0, 0xC4);
+
+int g_selected = 1; // 0 = Exit Game, 1 = Cancel (safe default)
+int g_result = -1;  // -1 = running, 0 = Cancel, 1 = Exit Game
+bool g_done = false;
+
+RECT exit_btn_rect() {
+    return {60, 146, 60 + kBtnW, 146 + kBtnH};
+}
+
+RECT cancel_btn_rect() {
+    return {kWinW - 60 - kBtnW, 146, kWinW - 60, 146 + kBtnH};
+}
+
+void draw_button(HDC hdc, const RECT& r, const char* label, COLORREF fill, COLORREF ring, bool selected, HFONT font) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, selected ? 3 : 1, ring);
+    HGDIOBJ old_br = SelectObject(hdc, br);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, 10, 10);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kWhite);
+    HGDIOBJ old_font = SelectObject(hdc, font);
+    RECT tr = r;
+    DrawTextA(hdc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, old_font);
+}
+
+LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+
+            RECT full{0, 0, kWinW, kWinH};
+            HBRUSH bg_br = CreateSolidBrush(kBgDark);
+            FillRect(hdc, &full, bg_br);
+            DeleteObject(bg_br);
+
+            RECT card{6, 6, kWinW - 6, kWinH - 6};
+            HBRUSH card_br = CreateSolidBrush(kCardBg);
+            HPEN border_pen = CreatePen(PS_SOLID, 1, kBorder);
+            HGDIOBJ old_br = SelectObject(hdc, card_br);
+            HGDIOBJ old_pen = SelectObject(hdc, border_pen);
+            RoundRect(hdc, card.left, card.top, card.right, card.bottom, 12, 12);
+            SelectObject(hdc, old_br);
+            SelectObject(hdc, old_pen);
+            DeleteObject(card_br);
+            DeleteObject(border_pen);
+
+            // Top red & bottom blue brand bars
+            RECT top_bar{14, 6, kWinW - 14, 10};
+            HBRUSH red_br = CreateSolidBrush(kRed);
+            FillRect(hdc, &top_bar, red_br);
+            DeleteObject(red_br);
+
+            RECT bot_bar{14, kWinH - 9, kWinW - 14, kWinH - 6};
+            HBRUSH blue_br = CreateSolidBrush(kBlue);
+            FillRect(hdc, &bot_bar, blue_br);
+            DeleteObject(blue_br);
+
+            HFONT title_font = CreateFontA(-22, 0, 0, 0, FW_BOLD, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+            HFONT body_font = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+            HFONT btn_font = CreateFontA(-16, 0, 0, 0, FW_BOLD, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ old_font = SelectObject(hdc, title_font);
+            SetTextColor(hdc, kWhite);
+            RECT tr{24, 28, kWinW - 24, 60};
+            DrawTextA(hdc, "TEKNUX PENGUIN", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, body_font);
+            SetTextColor(hdc, kMuted);
+            RECT br_txt{24, 72, kWinW - 24, 120};
+            DrawTextA(hdc, "Game Paused\nExit Contra: Evolution?", -1, &br_txt,
+                DT_CENTER | DT_WORDBREAK);
+            SelectObject(hdc, old_font);
+
+            draw_button(hdc, exit_btn_rect(), "Exit Game",
+                g_selected == 0 ? kRedHi : kRed,
+                g_selected == 0 ? kWhite : kRed,
+                g_selected == 0, btn_font);
+            draw_button(hdc, cancel_btn_rect(), "Cancel",
+                g_selected == 1 ? kBlueHi : kBlue,
+                g_selected == 1 ? kWhite : kBlue,
+                g_selected == 1, btn_font);
+
+            DeleteObject(title_font);
+            DeleteObject(body_font);
+            DeleteObject(btn_font);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            const RECT er = exit_btn_rect();
+            const RECT cr = cancel_btn_rect();
+            if (PtInRect(&er, pt)) {
+                g_result = 1;
+                g_done = true;
+                DestroyWindow(hwnd);
+            } else if (PtInRect(&cr, pt)) {
+                g_result = 0;
+                g_done = true;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_LEFT || wp == 'A') {
+                g_selected = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_RIGHT || wp == 'D') {
+                g_selected = 1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == VK_RETURN) {
+                g_result = (g_selected == 0) ? 1 : 0;
+                g_done = true;
+                DestroyWindow(hwnd);
+            } else if (wp == VK_ESCAPE) {
+                g_result = 0;
+                g_done = true;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE:
+            g_result = 0;
+            g_done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+}
+
+bool show_themed_pause_dialog() {
+    static bool registered = false;
+    HINSTANCE hinst = GetModuleHandleA(nullptr);
+    if (!registered) {
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = wnd_proc;
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        wc.lpszClassName = "TeknuxPauseDlg";
+        RegisterClassA(&wc);
+        registered = true;
+    }
+
+    g_selected = 1; // Default to Cancel for safety
+    g_result = -1;
+    g_done = false;
+
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    const int px = (sw > kWinW) ? (sw - kWinW) / 2 : 0;
+    const int py = (sh > kWinH) ? (sh - kWinH) / 2 : 0;
+
+    HWND hwnd = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        "TeknuxPauseDlg", "Teknux Penguin",
+        WS_POPUP | WS_VISIBLE,
+        px, py, kWinW, kWinH,
+        nullptr, nullptr, hinst, nullptr);
+    if (!hwnd) {
+        return false;
+    }
+    SetForegroundWindow(hwnd);
+
+    // Track previous XInput button state so holding L1+R1 doesn't trigger confirm.
+    WORD prev_btns = 0;
+    {
+        XINPUT_STATE st{};
+        if (XInputGetState(0, &st) == ERROR_SUCCESS) prev_btns = st.Gamepad.wButtons;
+    }
+
+    while (!g_done) {
+        MSG msg{};
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+
+        XINPUT_STATE st{};
+        if (XInputGetState(0, &st) == ERROR_SUCCESS) {
+            const WORD b = st.Gamepad.wButtons;
+            const WORD edge = static_cast<WORD>(b & ~prev_btns);
+            const SHORT lx = st.Gamepad.sThumbLX;
+            if ((edge & kPadLeft) || lx < -18000) {
+                if (g_selected != 0) {
+                    g_selected = 0;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else if ((edge & kPadRight) || lx > 18000) {
+                if (g_selected != 1) {
+                    g_selected = 1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else if (edge & kPadA) {
+                g_result = (g_selected == 0) ? 1 : 0;
+                g_done = true;
+                DestroyWindow(hwnd);
+            } else if (edge & kPadB) {
+                g_result = 0;
+                g_done = true;
+                DestroyWindow(hwnd);
+            }
+            prev_btns = b;
+        }
+        Sleep(16);
+    }
+
+    return g_result == 1;
+}
+
+} // namespace pause_dlg
+
 DWORD WINAPI exit_confirm_thread_proc(LPVOID) {
     const DWORD pid = GetCurrentProcessId();
     const DWORD self_tid = GetCurrentThreadId();
     std::vector<HANDLE> suspended_threads;
 
     // Suspend all other threads in the process so gameplay pauses cleanly
-    // while the confirmation dialog is open.
+    // while the themed confirmation dialog is open.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap != INVALID_HANDLE_VALUE) {
         THREADENTRY32 te{};
@@ -711,13 +957,7 @@ DWORD WINAPI exit_confirm_thread_proc(LPVOID) {
         CloseHandle(snap);
     }
 
-    // Pass nullptr owner so MessageBoxA pumps its own queue without deadlocking
-    // against the suspended main window thread.
-    const int res = MessageBoxA(
-        nullptr,
-        "Game Paused\n\nExit Contra: Evolution?\nSelect OK to quit, or Cancel to resume playing.",
-        "Teknux Penguin",
-        MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2);
+    const bool confirmed_exit = pause_dlg::show_themed_pause_dialog();
 
     // Resume all paused threads before exiting or returning to gameplay.
     for (HANDLE th : suspended_threads) {
@@ -725,8 +965,8 @@ DWORD WINAPI exit_confirm_thread_proc(LPVOID) {
         CloseHandle(th);
     }
 
-    if (res == IDOK) {
-        shim_log("User confirmed exit from pause dialog");
+    if (confirmed_exit) {
+        shim_log("User confirmed exit from themed pause dialog");
         HWND owner = (g_main_hwnd && IsWindow(g_main_hwnd)) ? g_main_hwnd : nullptr;
         if (owner) {
             PostMessageA(owner, WM_CLOSE, 0, 0);
@@ -734,7 +974,7 @@ DWORD WINAPI exit_confirm_thread_proc(LPVOID) {
             ExitProcess(0);
         }
     } else {
-        shim_log("User resumed game from pause dialog");
+        shim_log("User resumed game from themed pause dialog");
     }
     InterlockedExchange(&g_exit_dialog_open, 0);
     return 0;

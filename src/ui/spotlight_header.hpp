@@ -4,12 +4,13 @@
 
 #include <QFrame>
 #include <QLabel>
+#include <QPixmap>
 #include <QPushButton>
 
 namespace parrotlichii::ui {
 
-/// Spotlight Hero Header displaying the selected arcade game,
-/// platform/runner/AMD badges, and primary actions matching the Teknux Penguin layout.
+/// Spotlight Hero Header displaying the selected arcade game over the
+/// Teknux Penguin arcade banner artwork, with badges and primary actions.
 class SpotlightHeader final : public QFrame {
     Q_OBJECT
 
@@ -22,8 +23,12 @@ signals:
     void play_requested(const QString& game_id);
     void add_to_steam_requested(const QString& game_id);
 
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
 private:
     QString current_game_id_;
+    QPixmap banner_pixmap_;
     QLabel* title_label_ = nullptr;
     QLabel* platform_badge_ = nullptr;
     QLabel* runner_badge_ = nullptr;
