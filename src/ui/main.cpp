@@ -84,8 +84,13 @@ int main(int argc, char* argv[]) {
     const bool deck_mode = parrotlichii::steamos::XdgPaths::is_steam_deck_mode();
     app.setStyleSheet(parrotlichii::ui::build_application_stylesheet(deck_mode));
 
-    // Show branded Teknux Penguin splash screen while indexing compatible profiles
-    QPixmap splash_pixmap(":/assets/splash/teknux_penguin_splash.jpg");
+    // Show branded Teknux Penguin splash screen (PNG is built directly into Qt6Gui,
+    // avoiding missing JPEG imageformat plugins inside AppImages on SteamOS).
+    QPixmap splash_pixmap(":/assets/splash/teknux_penguin_splash.png");
+    if (splash_pixmap.isNull()) {
+        splash_pixmap = QPixmap(800, 450);
+        splash_pixmap.fill(QColor("#0F141C"));
+    }
     QSplashScreen splash(splash_pixmap.scaled(
         deck_mode ? 960 : 800,
         deck_mode ? 540 : 450,
