@@ -22,7 +22,7 @@ jobs:
             g++-mingw-w64-i686 \
             fuse libfuse2 file wget
 
-      - name: Build clean-room libacio.dll shim (Contra: Evolution)
+      - name: "Build clean-room libacio.dll shim (Contra Evolution)"
         run: |
           mkdir -p shims/contra/build
           i686-w64-mingw32-g++ -shared -O2 -std=c++17 \
