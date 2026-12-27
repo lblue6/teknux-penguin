@@ -60,12 +60,22 @@ int main(int argc, char* argv[]) {
     assert(parsed.config_values.size() == 1);
     assert(parsed.config_values[0].options.size() == 2);
 
-    // 3. Standalone Linux runner + gamescope command construction test
+    // 3. Headless TeknoParrot runner + gamescope command construction test
     auto runner = backend::RunnerFactory::create_for_emulator("ElfLdr2");
     backend::LaunchRequest req;
     req.game = parsed;
-    req.game.detected_executable_path = "/games/2spicy/elf/apacheM_HD.elf";
-    req.game.detected_root_dir = "/games/2spicy";
+    if (argc >= 2 && std::filesystem::exists(argv[1])) {
+        req.teknoparrot_root = argv[1];
+    } else {
+        // Create temporary fake TeknoParrotUi binary for portable unit testing
+        const auto tmp_tp = std::filesystem::temp_directory_path() / "teknux_tp_stub";
+        std::filesystem::create_directories(tmp_tp);
+        {
+            std::ofstream f(tmp_tp / "TeknoParrotUi");
+            f << "#!/bin/sh\n";
+        }
+        req.teknoparrot_root = tmp_tp.string();
+    }
     req.use_gamescope = true;
     req.use_mangohud = true;
     req.test_menu = true;

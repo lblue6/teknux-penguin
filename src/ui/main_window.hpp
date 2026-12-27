@@ -3,7 +3,6 @@
 #include "core/app_settings.hpp"
 #include "core/game_entry.hpp"
 
-#include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QLabel>
@@ -46,7 +45,6 @@ private:
     QListWidget* sidebar_nav_ = nullptr;
     SpotlightHeader* spotlight_ = nullptr;
     QLineEdit* search_box_ = nullptr;
-    QComboBox* runner_filter_ = nullptr;
     QTableWidget* game_table_ = nullptr;
     QLabel* status_label_ = nullptr;
 };

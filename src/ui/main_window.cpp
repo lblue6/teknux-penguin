@@ -12,8 +12,11 @@
 #include "ui/spotlight_header.hpp"
 #include "ui/theme.hpp"
 
+#include <QBrush>
+#include <QColor>
 #include <QCoreApplication>
 #include <QFileDialog>
+#include <QFont>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QMessageBox>
@@ -24,6 +27,7 @@
 #include <QStatusBar>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <filesystem>
 
 namespace parrotlichii::ui {
@@ -109,11 +113,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     search_box_ = new QLineEdit(toolbar);
     search_box_->setPlaceholderText("Search title, platform, or genre...");
 
-    runner_filter_ = new QComboBox(toolbar);
-    runner_filter_->addItems({"All Runners", "TeknoParrot", "ElfLdr2", "Lindbergh", "SegaTools", "cxbxr"});
-
     tool_layout->addWidget(search_box_, 1);
-    tool_layout->addWidget(runner_filter_);
 
     game_table_ = new QTableWidget(central);
     game_table_->setColumnCount(5);
@@ -136,7 +136,6 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
 
     connect(sidebar_nav_, &QListWidget::currentRowChanged, this, [this](int) { apply_filters(); });
     connect(search_box_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filters(); });
-    connect(runner_filter_, &QComboBox::currentTextChanged, this, [this](const QString&) { apply_filters(); });
 
     connect(game_table_, &QTableWidget::currentCellChanged, this,
         [this](int row, int, int, int) {
@@ -258,7 +257,6 @@ void MainWindow::load_library() {
 void MainWindow::apply_filters() {
     const int nav_row = sidebar_nav_->currentRow();
     const QString query = search_box_->text().trimmed().toLower();
-    const QString runner = runner_filter_->currentText();
 
     filtered_indices_.clear();
     for (size_t i = 0; i < all_games_.size(); ++i) {
@@ -269,8 +267,6 @@ void MainWindow::apply_filters() {
         if (nav_row == 3 && g.emulator_type != "cxbxr") continue;
         if (nav_row == 4 && !g.gun_game) continue;
 
-        if (runner != "All Runners" && QString::fromStdString(g.emulator_type) != runner) continue;
-
         if (!query.isEmpty()) {
             const QString hay = QString::fromStdString(g.display_name + " " + g.platform + " " + g.genre).toLower();
             if (!hay.contains(query)) continue;
@@ -279,15 +275,43 @@ void MainWindow::apply_filters() {
         filtered_indices_.push_back(i);
     }
 
+    // Float games that already have files on disk to the top so they are easy to launch.
+    std::stable_sort(filtered_indices_.begin(), filtered_indices_.end(), [this](size_t a, size_t b) {
+        return all_games_[a].is_installed && !all_games_[b].is_installed;
+    });
+
+    const QBrush installed_brush(QColor(BrandPalette::kParrotBlue));
+    const QBrush missing_brush(QColor(BrandPalette::kTextMuted));
+
     game_table_->setRowCount(static_cast<int>(filtered_indices_.size()));
     for (size_t row = 0; row < filtered_indices_.size(); ++row) {
         const auto& g = all_games_[filtered_indices_[row]];
-        game_table_->setItem(static_cast<int>(row), 0, new QTableWidgetItem(QString::fromStdString(g.display_name)));
-        game_table_->setItem(static_cast<int>(row), 1, new QTableWidgetItem(QString::fromStdString(g.platform)));
-        game_table_->setItem(static_cast<int>(row), 2, new QTableWidgetItem(QString::fromStdString(g.emulator_type)));
-        game_table_->setItem(static_cast<int>(row), 3, new QTableWidgetItem(QString::fromStdString(g.release_year)));
-        game_table_->setItem(static_cast<int>(row), 4,
-            new QTableWidgetItem(QString::fromStdString(core::gpu_compat_to_string(g.amd))));
+        const QString title_text = (g.is_installed ? "● " : "") + QString::fromStdString(g.display_name);
+
+        auto* title_item = new QTableWidgetItem(title_text);
+        auto* plat_item = new QTableWidgetItem(QString::fromStdString(g.platform));
+        auto* runner_item = new QTableWidgetItem(QString::fromStdString(g.emulator_type));
+        auto* year_item = new QTableWidgetItem(QString::fromStdString(g.release_year));
+        auto* amd_item = new QTableWidgetItem(QString::fromStdString(core::gpu_compat_to_string(g.amd)));
+
+        QFont row_font = title_item->font();
+        if (g.is_installed) {
+            row_font.setBold(true);
+            for (auto* item : {title_item, plat_item, runner_item, year_item, amd_item}) {
+                item->setForeground(installed_brush);
+                item->setFont(row_font);
+            }
+        } else {
+            for (auto* item : {title_item, plat_item, runner_item, year_item, amd_item}) {
+                item->setForeground(missing_brush);
+            }
+        }
+
+        game_table_->setItem(static_cast<int>(row), 0, title_item);
+        game_table_->setItem(static_cast<int>(row), 1, plat_item);
+        game_table_->setItem(static_cast<int>(row), 2, runner_item);
+        game_table_->setItem(static_cast<int>(row), 3, year_item);
+        game_table_->setItem(static_cast<int>(row), 4, amd_item);
     }
 
     if (!filtered_indices_.empty()) {
@@ -346,9 +370,11 @@ void MainWindow::open_game_file(const QString& file_path) {
     }
 
     const auto& game = all_games_[*matched_idx];
+    const QString matched_name = QString::fromStdString(game.display_name);
     core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+    apply_filters();
     spotlight_->set_game(game);
-    status_label_->setText(QString("Ready to play: %1 (saved to cache)").arg(QString::fromStdString(game.display_name)));
+    status_label_->setText(QString("Ready to play: %1 (saved to cache)").arg(matched_name));
 }
 
 const core::GameEntry* MainWindow::find_game(const QString& game_id) const {
