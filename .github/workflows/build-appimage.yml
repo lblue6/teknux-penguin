@@ -19,7 +19,18 @@ jobs:
           sudo apt-get install -y \
             build-essential cmake ninja-build \
             qt6-base-dev qt6-base-dev-tools libqt6svg6-dev libgl1-mesa-dev \
+            g++-mingw-w64-i686 \
             fuse libfuse2 file wget
+
+      - name: Build clean-room libacio.dll shim (Contra: Evolution)
+        run: |
+          mkdir -p shims/contra/build
+          i686-w64-mingw32-g++ -shared -O2 -std=c++17 \
+            shims/contra/libacio_shim.cpp \
+            shims/contra/libacio.def \
+            -o shims/contra/build/libacio.dll \
+            -static-libgcc -static-libstdc++ -lxinput -Wl,--kill-at
+          ls -lh shims/contra/build/libacio.dll
 
       - name: Configure and build
         run: |
@@ -35,6 +46,8 @@ jobs:
           PATH: /home/runner/work/teknux-penguin/teknux-penguin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         run: |
           DESTDIR=AppDir cmake --install build
+          mkdir -p AppDir/usr/share/teknux-penguin/shims/contra
+          cp shims/contra/build/libacio.dll AppDir/usr/share/teknux-penguin/shims/contra/libacio.dll
           cp assets/icons/teknoparrot.png parrotlichii.png
           wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget -q -O linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
