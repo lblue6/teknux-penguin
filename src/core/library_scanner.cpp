@@ -75,6 +75,19 @@ std::string normalize_key(const std::string& input) {
     return out;
 }
 
+/// Returns true if the given regular file begins with the 4-byte Linux ELF magic.
+bool is_elf_binary(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        return false;
+    }
+    unsigned char magic[4] = {0, 0, 0, 0};
+    if (!file.read(reinterpret_cast<char*>(magic), sizeof(magic))) {
+        return false;
+    }
+    return magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+}
+
 /// Reads entry filenames from a .zip archive's central directory without
 /// extracting any data (instant even for multi-GB arcade dumps).
 std::vector<std::string> list_zip_entry_names(const std::filesystem::path& zip_path) {
@@ -265,6 +278,17 @@ size_t LibraryScanner::scan_game_directories(
                 }
             }
 
+            if (!matched) {
+                for (const auto& candidate : split_semicolon(game.executable_name)) {
+                    const std::filesystem::path full = dir / candidate;
+                    if (std::filesystem::is_regular_file(full, ec)) {
+                        exe_path = full;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+
             if (matched) {
                 game.is_installed = true;
                 game.detected_root_dir = dir.string();
@@ -379,14 +403,15 @@ std::optional<size_t> LibraryScanner::match_game_source(
                 }
             }
         }
-        // Second try any .exe / .elf directly inside the folder or 1 level down
+        // Second try any .exe / .elf or extensionless Linux ELF binary inside the folder
         for (const auto& entry : std::filesystem::recursive_directory_iterator(
                  source_path, std::filesystem::directory_options::skip_permission_denied, ec)) {
             if (!entry.is_regular_file(ec)) {
                 continue;
             }
             const std::string entry_ext = to_lower(entry.path().extension().string());
-            if (entry_ext == ".exe" || entry_ext == ".elf") {
+            if (entry_ext == ".exe" || entry_ext == ".elf" ||
+                (entry_ext.empty() && is_elf_binary(entry.path()))) {
                 if (auto idx = match_executable_file(games, entry.path())) {
                     games[*idx].detected_root_dir = source_path.string();
                     return idx;

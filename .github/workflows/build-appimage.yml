@@ -17,7 +17,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake ninja-build \
+            build-essential cmake ninja-build gcc-multilib \
             qt6-base-dev qt6-base-dev-tools libqt6svg6-dev libgl1-mesa-dev \
             g++-mingw-w64-i686 \
             fuse libfuse2 file wget
@@ -31,6 +31,19 @@ jobs:
             -o shims/contra/build/libacio.dll \
             -static-libgcc -static-libstdc++ -lxinput -lgdi32 -luser32 -Wl,--kill-at
           ls -lh shims/contra/build/libacio.dll
+
+      - name: "Build clean-room Lindbergh 32-bit shims (After Burner Climax)"
+        run: |
+          mkdir -p shims/lindbergh/build
+          gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
+            shims/lindbergh/libsegaapi.c \
+            -o shims/lindbergh/build/libsegaapi.so \
+            -Wl,-soname,libsegaapi.so
+          gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
+            shims/lindbergh/liblindbergh_hook.c \
+            -o shims/lindbergh/build/liblindbergh_hook.so \
+            -ldl -lpthread
+          ls -lh shims/lindbergh/build/*.so
 
       - name: Configure and build
         run: |
@@ -48,6 +61,9 @@ jobs:
           DESTDIR=AppDir cmake --install build
           mkdir -p AppDir/usr/share/teknux-penguin/shims/contra
           cp shims/contra/build/libacio.dll AppDir/usr/share/teknux-penguin/shims/contra/libacio.dll
+          mkdir -p AppDir/usr/share/teknux-penguin/shims/lindbergh
+          cp shims/lindbergh/build/libsegaapi.so AppDir/usr/share/teknux-penguin/shims/lindbergh/libsegaapi.so
+          cp shims/lindbergh/build/liblindbergh_hook.so AppDir/usr/share/teknux-penguin/shims/lindbergh/liblindbergh_hook.so
           cp assets/icons/teknoparrot.png parrotlichii.png
           wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget -q -O linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage

@@ -184,8 +184,15 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
                 const auto& selected = all_games_[filtered_indices_[static_cast<size_t>(row)]];
                 spotlight_->set_game(selected);
                 if (screenshot_preview_) {
+                    QString cover_res;
                     if (selected.id == "Contra") {
-                        const QPixmap cover(":/assets/ui/contra_cover.png");
+                        cover_res = ":/assets/ui/contra_cover.png";
+                    } else if (selected.id == "abcELF2" ||
+                               selected.display_name.find("After Burner Climax") != std::string::npos) {
+                        cover_res = ":/assets/ui/abc_cover.png";
+                    }
+                    if (!cover_res.isEmpty()) {
+                        const QPixmap cover(cover_res);
                         if (!cover.isNull()) {
                             screenshot_preview_->setPixmap(cover.scaled(
                                 screenshot_preview_->size(),
@@ -233,7 +240,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
             this,
             "Select Game Executable or ZIP Archive",
             QString(),
-            "Arcade Games (*.exe *.elf *.zip);;All Files (*)");
+            "All Game Files (*);;Arcade Games (*.exe *.elf *.zip)");
         if (!file.isEmpty()) {
             open_game_file(file);
         }
