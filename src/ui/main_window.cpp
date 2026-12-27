@@ -429,13 +429,19 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     process->setStandardOutputFile(QString::fromStdString(log_file));
     process->setStandardErrorFile(QString::fromStdString(log_file), QIODevice::Append);
 
-    if (!cmd.environment.empty()) {
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        for (const auto& [k, v] : cmd.environment) {
-            env.insert(QString::fromStdString(k), QString::fromStdString(v));
-        }
-        process->setProcessEnvironment(env);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    // Strip AppImage runtime variables so Proton (Python) and Wine load system
+    // libraries cleanly instead of colliding with /tmp/.mount_Teknux.../usr/lib.
+    env.remove("LD_LIBRARY_PATH");
+    env.remove("LD_PRELOAD");
+    env.remove("PYTHONHOME");
+    env.remove("PYTHONPATH");
+    env.remove("QT_PLUGIN_PATH");
+    env.remove("QT_QPA_PLATFORM_PLUGIN_PATH");
+    for (const auto& [k, v] : cmd.environment) {
+        env.insert(QString::fromStdString(k), QString::fromStdString(v));
     }
+    process->setProcessEnvironment(env);
 
     const QString game_title = QString::fromStdString(game->display_name);
     const QString runner_name = QString::fromStdString(cmd.runner_name);

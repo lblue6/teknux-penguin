@@ -104,17 +104,23 @@ int main(int argc, char* argv[]) {
         QColor("#F2F6FA"));
     app.processEvents();
 
+    // Keep MainWindow off the first paint tick so Wayland/KWin displays the
+    // full-color PNG splash screen immediately instead of a black buffer while
+    // scanning the GameProfiles/Metadata directories.
     const QString tp_root = detect_teknoparrot_root();
-    parrotlichii::ui::MainWindow window(tp_root, deck_mode);
+    parrotlichii::ui::MainWindow* window = nullptr;
 
-    // Keep the splash screen visible briefly for a smooth SteamOS launch feel
-    QTimer::singleShot(1400, &splash, [&]() {
-        if (deck_mode) {
-            window.showFullScreen();
-        } else {
-            window.show();
-        }
-        splash.finish(&window);
+    QTimer::singleShot(150, &app, [&]() {
+        window = new parrotlichii::ui::MainWindow(tp_root, deck_mode);
+        window->setAttribute(Qt::WA_DeleteOnClose);
+        QTimer::singleShot(1200, &splash, [&]() {
+            if (deck_mode) {
+                window->showFullScreen();
+            } else {
+                window->show();
+            }
+            splash.finish(window);
+        });
     });
 
     return app.exec();
