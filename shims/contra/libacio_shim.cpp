@@ -51,6 +51,99 @@ void shim_log(const char* msg) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Clean-room GDI32 font resilience hooks for AMContra.exe (0x00434f00 crash).
+// Some Proton/Wine builds fail SelectObject/CreateFontA on embedded fonts,
+// leaving a NULL HGDIOBJ that triggers a NULL dereference at 0x0043506d.
+// ---------------------------------------------------------------------------
+using CreateFontAFn = HFONT(WINAPI*)(
+    int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCSTR);
+using SelectObjectFn = HGDIOBJ(WINAPI*)(HDC, HGDIOBJ);
+
+CreateFontAFn g_orig_CreateFontA = nullptr;
+SelectObjectFn g_orig_SelectObject = nullptr;
+int g_gdi_null_logs = 0;
+
+HFONT WINAPI hook_CreateFontA(
+    int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
+    DWORD bItalic, DWORD bUnderline, DWORD bStrikeOut, DWORD iCharSet,
+    DWORD iOutPrecision, DWORD iClipPrecision, DWORD iQuality,
+    DWORD iPitchAndFamily, LPCSTR pszFaceName) {
+    HFONT font = g_orig_CreateFontA(
+        cHeight, cWidth, cEscapement, cOrientation, cWeight,
+        bItalic, bUnderline, bStrikeOut, iCharSet,
+        iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily, pszFaceName);
+    if (g_gdi_null_logs < 20) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "CreateFontA(h=%d, face='%s') -> %p",
+            cHeight, pszFaceName ? pszFaceName : "(null)", static_cast<void*>(font));
+        shim_log(buf);
+        ++g_gdi_null_logs;
+    }
+    if (!font) {
+        font = g_orig_CreateFontA(
+            cHeight, cWidth, cEscapement, cOrientation, cWeight,
+            bItalic, bUnderline, bStrikeOut, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, "Arial");
+        if (!font) {
+            font = static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
+        }
+        shim_log("CreateFontA fallback applied");
+    }
+    return font;
+}
+
+HGDIOBJ WINAPI hook_SelectObject(HDC hdc, HGDIOBJ h) {
+    if (!h) {
+        shim_log("SelectObject called with NULL object -> substituting SYSTEM_FONT");
+        h = GetStockObject(SYSTEM_FONT);
+    }
+    HGDIOBJ prev = g_orig_SelectObject(hdc, h);
+    if (!prev && g_gdi_null_logs < 25) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "SelectObject(hdc=%p, h=%p) -> NULL",
+            static_cast<void*>(hdc), static_cast<void*>(h));
+        shim_log(buf);
+        ++g_gdi_null_logs;
+    }
+    return prev;
+}
+
+void install_gdi_font_hooks() {
+    // Only hook when attached inside AMContra.exe (image base 0x00400000).
+    HMODULE exe = GetModuleHandleA(nullptr);
+    if (reinterpret_cast<uintptr_t>(exe) != 0x00400000u) {
+        return;
+    }
+
+    auto patch_iat = [](uintptr_t slot_addr, void* replacement, void** out_orig) -> bool {
+        auto* slot = reinterpret_cast<void**>(slot_addr);
+        DWORD old_prot = 0;
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            return false;
+        }
+        if (out_orig) *out_orig = *slot;
+        *slot = replacement;
+        VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+        return true;
+    };
+
+    const bool ok_font = patch_iat(
+        0x00557044u,
+        reinterpret_cast<void*>(&hook_CreateFontA),
+        reinterpret_cast<void**>(&g_orig_CreateFontA));
+    const bool ok_sel = patch_iat(
+        0x0055704Cu,
+        reinterpret_cast<void*>(&hook_SelectObject),
+        reinterpret_cast<void**>(&g_orig_SelectObject));
+
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "GDI32 IAT hooks installed: CreateFontA=%d SelectObject=%d",
+        ok_font ? 1 : 0, ok_sel ? 1 : 0);
+    shim_log(buf);
+}
+
 bool read_key(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
@@ -242,6 +335,7 @@ bool __cdecl shim_ac_io_icca_get_uid(int, void* out_uid) {
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         shim_log("Teknux Penguin clean-room libacio.dll attached");
+        install_gdi_font_hooks();
     } else if (reason == DLL_PROCESS_DETACH && g_log) {
         shim_log("libacio.dll detached");
         std::fclose(g_log);
