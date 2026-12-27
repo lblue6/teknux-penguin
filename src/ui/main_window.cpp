@@ -426,8 +426,8 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     process->setProgram(QString::fromStdString(cmd.program));
     process->setArguments(qt_args);
     process->setWorkingDirectory(QString::fromStdString(cmd.working_directory));
-    process->setStandardOutputFile(QString::fromStdString(log_file));
-    process->setStandardErrorFile(QString::fromStdString(log_file), QIODevice::Append);
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    process->setStandardOutputFile(QString::fromStdString(log_file), QIODevice::Truncate);
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     // Strip AppImage runtime variables so Proton (Python) and Wine load system
