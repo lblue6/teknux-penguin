@@ -59,6 +59,13 @@ public:
             return cmd;
         }
 
+        // Guard against accidentally passing an unextracted .zip archive to Proton/Wine.
+        const std::string ext = std::filesystem::path(request.game.detected_executable_path).extension().string();
+        if (ext == ".zip" || ext == ".ZIP") {
+            cmd.error_message = "This game is still inside a .zip archive. Extract it first and select the .exe inside its folder.";
+            return cmd;
+        }
+
         const auto runtime = WineLocator::detect_best_runtime();
         if (!runtime.found) {
             cmd.error_message = "Proton or Wine was not found on this system. Install Proton-GE or Wine on SteamOS.";
@@ -110,6 +117,12 @@ public:
 
         if (request.game.detected_executable_path.empty()) {
             cmd.error_message = "No game ELF executable selected yet. Use 'Open Game File / ZIP...' or 'Scan Games Folder' first.";
+            return cmd;
+        }
+
+        const std::string ext = std::filesystem::path(request.game.detected_executable_path).extension().string();
+        if (ext == ".zip" || ext == ".ZIP") {
+            cmd.error_message = "This game is still inside a .zip archive. Extract it first and select the .elf inside its folder.";
             return cmd;
         }
 

@@ -331,6 +331,10 @@ std::optional<size_t> LibraryScanner::match_game_source(
 
     // Case 1: User picked a .zip archive directly
     if (ext == ".zip" && std::filesystem::is_regular_file(source_path, ec)) {
+        // Ignore macOS AppleDouble metadata files (._*).
+        if (source_path.filename().string().rfind("._", 0) == 0) {
+            return std::nullopt;
+        }
         const auto entries = list_zip_entry_names(source_path);
         for (const auto& entry_name : entries) {
             const std::string base = to_lower(

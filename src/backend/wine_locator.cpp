@@ -2,6 +2,7 @@
 
 #include "steamos/xdg_paths.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <vector>
@@ -43,21 +44,35 @@ RuntimeInfo scan_proton_root(const std::filesystem::path& root) {
     if (!std::filesystem::is_directory(root, ec)) {
         return {};
     }
+    std::vector<std::filesystem::path> candidates;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
         if (!entry.is_directory(ec)) {
             continue;
         }
         const auto proton_bin = entry.path() / "proton";
         if (std::filesystem::is_regular_file(proton_bin, ec)) {
-            RuntimeInfo info;
-            info.found = true;
-            info.is_proton = true;
-            info.executable_path = proton_bin.string();
-            info.display_name = entry.path().filename().string();
-            return info;
+            candidates.push_back(entry.path());
         }
     }
-    return {};
+    if (candidates.empty()) {
+        return {};
+    }
+    // Prefer "Proton-GE Latest" first, otherwise sort descending by name so newer
+    // GE-Proton versions (e.g. GE-Proton11-5) win over older ones (GE-Proton8-30).
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+        const std::string na = a.filename().string();
+        const std::string nb = b.filename().string();
+        if (na == "Proton-GE Latest") return true;
+        if (nb == "Proton-GE Latest") return false;
+        return na > nb;
+    });
+
+    RuntimeInfo info;
+    info.found = true;
+    info.is_proton = true;
+    info.executable_path = (candidates.front() / "proton").string();
+    info.display_name = candidates.front().filename().string();
+    return info;
 }
 
 } // namespace
