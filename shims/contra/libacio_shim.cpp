@@ -4,11 +4,13 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <xinput.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -21,18 +23,20 @@ constexpr WORD kPadStart  = 0x0010;
 constexpr WORD kPadBack   = 0x0020;
 constexpr WORD kPadLThumb = 0x0040;
 constexpr WORD kPadRThumb = 0x0080;
+constexpr WORD kPadL1     = 0x0100;
+constexpr WORD kPadR1     = 0x0200;
 constexpr WORD kPadA      = 0x1000;
 constexpr WORD kPadB      = 0x2000;
 constexpr WORD kPadX      = 0x4000;
 constexpr WORD kPadY      = 0x8000;
 
-// Konami HBHI input bit layout (written into ac_io_hbhi_ty_input_access buffer).
-// Note: diagnostic logging records transitions so exact bit positions can be
-// verified live on Steam Deck hardware.
+HWND g_main_hwnd = nullptr;
+volatile LONG g_exit_dialog_open = 0;
+
+// Konami HBHI input layout (25-byte ac_io_hbhi_ty_input_access array,
+// verified from AMContra.exe 0x004cdf00..0x004ce156). Each byte is 1=pressed.
 struct HbhiInputBuffer {
-    uint32_t raw_buttons;
-    uint32_t system_buttons;
-    uint32_t reserved[6];
+    uint8_t b[25];
 };
 
 HbhiInputBuffer g_input{};
@@ -40,6 +44,8 @@ uint32_t g_coin_stock[2] = {0, 0};
 bool g_prev_coin = false;
 bool g_initialized = false;
 FILE* g_log = nullptr;
+bool g_xinput_logged = false;
+WORD g_last_logged_btns = 0;
 
 void shim_log(const char* msg) {
     if (!g_log) {
@@ -62,12 +68,98 @@ using SelectObjectFn = HGDIOBJ(WINAPI*)(HDC, HGDIOBJ);
 using CreateWindowExAFn = HWND(WINAPI*)(
     DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
 using SetWindowPosFn = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+using ExitProcessFn = void(WINAPI*)(UINT);
+using PostQuitMessageFn = void(WINAPI*)(int);
+using GetLocalTimeFn = void(WINAPI*)(LPSYSTEMTIME);
+using GetSystemTimeAsFileTimeFn = void(WINAPI*)(LPFILETIME);
+using AvsClockGetFn = uint32_t(__cdecl*)(void);
+using AvsLocaltimeFn = void*(__cdecl*)(void*, uint32_t);
 
 CreateFontAFn g_orig_CreateFontA = nullptr;
 SelectObjectFn g_orig_SelectObject = nullptr;
 CreateWindowExAFn g_orig_CreateWindowExA = nullptr;
 SetWindowPosFn g_orig_SetWindowPos = nullptr;
+ExitProcessFn g_orig_ExitProcess = nullptr;
+PostQuitMessageFn g_orig_PostQuitMessage = nullptr;
+GetLocalTimeFn g_orig_GetLocalTime = nullptr;
+GetSystemTimeAsFileTimeFn g_orig_GetSystemTimeAsFileTime = nullptr;
+AvsClockGetFn g_orig_avs_clock_get = nullptr;
+AvsLocaltimeFn g_orig_avs_localtime = nullptr;
 int g_gdi_null_logs = 0;
+
+void WINAPI hook_PostQuitMessage(int exit_code) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "PostQuitMessage(code=%d) called from %p",
+        exit_code, __builtin_return_address(0));
+    shim_log(buf);
+    if (g_orig_PostQuitMessage) {
+        g_orig_PostQuitMessage(exit_code);
+    }
+}
+
+void* __cdecl hook_avs_localtime(void* out_tm, uint32_t sec) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "avs_time_localtime_from_sec(sec=%u)", sec);
+        shim_log(buf);
+    }
+    if (sec == 0 || sec > 1600000000u) {
+        sec = 1434369600u; // 2015-06-15 12:00:00 UTC
+    }
+    return g_orig_avs_localtime ? g_orig_avs_localtime(out_tm, sec) : out_tm;
+}
+
+void WINAPI hook_GetSystemTimeAsFileTime(LPFILETIME ft) {
+    if (!ft) {
+        return;
+    }
+    // 2015-06-15 12:00:00 UTC expressed as Windows FILETIME (100ns ticks since 1601).
+    SYSTEMTIME st{};
+    st.wYear = 2015;
+    st.wMonth = 6;
+    st.wDay = 15;
+    st.wHour = 12;
+    SystemTimeToFileTime(&st, ft);
+}
+
+uint32_t __cdecl hook_avs_clock_get() {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        shim_log("avs_clock_get hooked -> returning 2015-06-15 (1434369600)");
+    }
+    return 1434369600u; // 2015-06-15 12:00:00 UTC
+}
+
+void WINAPI hook_GetLocalTime(LPSYSTEMTIME st) {
+    if (!st) {
+        return;
+    }
+    if (g_orig_GetLocalTime) {
+        g_orig_GetLocalTime(st);
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "GetLocalTime original=%04u-%02u-%02u",
+            st->wYear, st->wMonth, st->wDay);
+        shim_log(buf);
+    }
+    if (st->wYear < 2013 || st->wYear > 2020) {
+        st->wYear = 2015;
+    }
+}
+
+void WINAPI hook_ExitProcess(UINT code) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "ExitProcess(code=%u) called from %p",
+        static_cast<unsigned int>(code), __builtin_return_address(0));
+    shim_log(buf);
+    g_orig_ExitProcess(code);
+}
 
 HWND WINAPI hook_CreateWindowExA(
     DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle,
@@ -77,24 +169,52 @@ HWND WINAPI hook_CreateWindowExA(
         (lpClassName && reinterpret_cast<uintptr_t>(lpClassName) > 0xFFFF &&
          std::strstr(lpClassName, "AMCONTRA") != nullptr);
     if (is_amcontra && (nWidth > 1280 || nHeight > 800)) {
+        // Keep AMContra's native 1920x1080 buffer so gamescope FSR scales it cleanly
+        // without double-resizing blur; only enforce borderless origin (0,0).
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-            "CreateWindowExA('%s') clamping %dx%d -> 1280x800 for Steam Deck",
+            "CreateWindowExA('%s') keeping native %dx%d for sharp FSR scaling",
             lpWindowName ? lpWindowName : "", nWidth, nHeight);
         shim_log(buf);
         X = 0;
         Y = 0;
-        nWidth = 1280;
-        nHeight = 800;
     }
     HWND hwnd = g_orig_CreateWindowExA(
         dwExStyle, lpClassName, lpWindowName, dwStyle,
         X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
     if (is_amcontra) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "CreateWindowExA('AMCONTRA') -> hwnd=%p",
-            static_cast<void*>(hwnd));
+        g_main_hwnd = hwnd;
+        const DWORD err = GetLastError();
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "CreateWindowExA('AMCONTRA') -> hwnd=%p isWin=%d lastErr=%lu style=%08lx ex=%08lx",
+            static_cast<void*>(hwnd), IsWindow(hwnd) ? 1 : 0,
+            static_cast<unsigned long>(err),
+            static_cast<unsigned long>(dwStyle),
+            static_cast<unsigned long>(dwExStyle));
         shim_log(buf);
+
+        if (!IsWindow(hwnd)) {
+            // If AMCONTRA's original WndProc/CreateWindowExA failed in Wine, create a
+            // clean borderless 1280x800 window so D3D9 can initialize and render.
+            static bool registered = false;
+            if (!registered) {
+                WNDCLASSA wc{};
+                wc.lpfnWndProc = DefWindowProcA;
+                wc.hInstance = hInstance;
+                wc.lpszClassName = "TeknuxContraWnd";
+                RegisterClassA(&wc);
+                registered = true;
+            }
+            hwnd = g_orig_CreateWindowExA(
+                0, "TeknuxContraWnd", "Contra: Evolution",
+                WS_POPUP | WS_VISIBLE, 0, 0, 1280, 800,
+                nullptr, nullptr, hInstance, nullptr);
+            std::snprintf(buf, sizeof(buf),
+                "Fallback window created -> hwnd=%p isWin=%d",
+                static_cast<void*>(hwnd), IsWindow(hwnd) ? 1 : 0);
+            shim_log(buf);
+        }
     }
     return hwnd;
 }
@@ -157,6 +277,9 @@ HGDIOBJ WINAPI hook_SelectObject(HDC hdc, HGDIOBJ h) {
     return prev;
 }
 
+uint8_t __cdecl hook_is_key_held(uint32_t dik);
+uint8_t __cdecl hook_is_key_triggered(uint32_t dik);
+
 void install_gdi_font_hooks() {
     // Only hook when attached inside AMContra.exe (image base 0x00400000).
     HMODULE exe = GetModuleHandleA(nullptr);
@@ -192,26 +315,301 @@ void install_gdi_font_hooks() {
         0x005572ECu,
         reinterpret_cast<void*>(&hook_SetWindowPos),
         reinterpret_cast<void**>(&g_orig_SetWindowPos));
+    const bool ok_exit = patch_iat(
+        0x00557220u,
+        reinterpret_cast<void*>(&hook_ExitProcess),
+        reinterpret_cast<void**>(&g_orig_ExitProcess));
+    const bool ok_pqm = patch_iat(
+        0x00557334u,
+        reinterpret_cast<void*>(&hook_PostQuitMessage),
+        reinterpret_cast<void**>(&g_orig_PostQuitMessage));
+    const bool ok_time = patch_iat(
+        0x00557184u,
+        reinterpret_cast<void*>(&hook_GetLocalTime),
+        reinterpret_cast<void**>(&g_orig_GetLocalTime));
+    const bool ok_ft = patch_iat(
+        0x0055724Cu,
+        reinterpret_cast<void*>(&hook_GetSystemTimeAsFileTime),
+        reinterpret_cast<void**>(&g_orig_GetSystemTimeAsFileTime));
+    const bool ok_avs_clk = patch_iat(
+        0x005574C8u,
+        reinterpret_cast<void*>(&hook_avs_clock_get),
+        reinterpret_cast<void**>(&g_orig_avs_clock_get));
+    const bool ok_avs_lt = patch_iat(
+        0x005574C4u,
+        reinterpret_cast<void*>(&hook_avs_localtime),
+        reinterpret_cast<void**>(&g_orig_avs_localtime));
 
-    char buf[192];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-        "IAT hooks installed: CreateFontA=%d SelectObject=%d CreateWindowExA=%d SetWindowPos=%d",
-        ok_font ? 1 : 0, ok_sel ? 1 : 0, ok_cwin ? 1 : 0, ok_swp ? 1 : 0);
+        "IAT hooks installed: Font=%d Sel=%d CWin=%d SWP=%d Exit=%d PQM=%d LT=%d FT=%d AVSClk=%d AVSLT=%d",
+        ok_font ? 1 : 0, ok_sel ? 1 : 0, ok_cwin ? 1 : 0, ok_swp ? 1 : 0,
+        ok_exit ? 1 : 0, ok_pqm ? 1 : 0, ok_time ? 1 : 0, ok_ft ? 1 : 0, ok_avs_clk ? 1 : 0, ok_avs_lt ? 1 : 0);
     shim_log(buf);
+
+    // Helper: round integer up to next power of 2 clamped to [8, 1024],
+    // matching AMContra.exe's 0x00434f00 texture-dimension logic.
+    auto next_pow2_clamped = [](int v) -> int {
+        if (v <= 8) return 8;
+        if (v <= 16) return 16;
+        if (v <= 32) return 32;
+        if (v <= 64) return 64;
+        if (v <= 128) return 128;
+        if (v <= 256) return 256;
+        if (v <= 512) return 512;
+        return 1024;
+    };
+    (void)next_pow2_clamped;
+
+    // Install clean C++ replacement at 0x00434f00 (thiscall: ECX=self,
+    // stack: const char* str, WORD* out_wh; callee pops 8 bytes).
+    auto compute_font_atlas_size = []() -> void* {
+        struct FontCtx {
+            void* vtbl;
+            HDC hdc;
+            HFONT font;
+            int height;
+        };
+        struct Fn {
+            static int __thiscall impl(FontCtx* self, const char* str, WORD* out_wh) {
+                if (!self || !str || !out_wh) {
+                    return 0;
+                }
+                const int len = static_cast<int>(std::strlen(str));
+                if (len <= 0) {
+                    return 0;
+                }
+                HDC hdc = self->hdc;
+                HFONT font = self->font ? self->font : static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
+                HGDIOBJ old = SelectObject(hdc, font);
+
+                SIZE sz{};
+                GetTextExtentPoint32A(hdc, str, len, &sz);
+
+                UINT ch = static_cast<unsigned char>(str[len - 1]);
+                if (len >= 2 && static_cast<unsigned char>(str[len - 2]) >= 0x80) {
+                    ch = (static_cast<unsigned int>(static_cast<unsigned char>(str[len - 2])) << 8) |
+                         static_cast<unsigned int>(static_cast<unsigned char>(str[len - 1]));
+                }
+                ABC abc{};
+                int extra = 0;
+                if (GetCharABCWidthsA(hdc, ch, ch, &abc)) {
+                    extra = (abc.abcC < 0) ? -abc.abcC : abc.abcC;
+                }
+
+                auto pow2 = [](int v) -> int {
+                    if (v <= 8) return 8;
+                    if (v <= 16) return 16;
+                    if (v <= 32) return 32;
+                    if (v <= 64) return 64;
+                    if (v <= 128) return 128;
+                    if (v <= 256) return 256;
+                    if (v <= 512) return 512;
+                    return 1024;
+                };
+
+                const int tex_w = pow2(static_cast<int>(sz.cx) + extra);
+                const int tex_h = pow2(self->height);
+                self->height = tex_h;
+
+                out_wh[0] = static_cast<WORD>(tex_w);
+                out_wh[1] = static_cast<WORD>(tex_h);
+
+                SelectObject(hdc, old);
+                return 0;
+            }
+        };
+        return reinterpret_cast<void*>(&Fn::impl);
+    };
+
+    auto* font_fn = reinterpret_cast<uint8_t*>(0x00434F00u);
+    DWORD old_prot = 0;
+    if (VirtualProtect(font_fn, 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        const uintptr_t dst = reinterpret_cast<uintptr_t>(compute_font_atlas_size());
+        const uintptr_t src = reinterpret_cast<uintptr_t>(font_fn);
+        const int32_t rel = static_cast<int32_t>(dst - (src + 5));
+        font_fn[0] = 0xE9; // JMP rel32
+        std::memcpy(font_fn + 1, &rel, sizeof(rel));
+        VirtualProtect(font_fn, 5, old_prot, &old_prot);
+        shim_log("Hooked 0x00434f00 with clean C++ font-atlas size calculator");
+    }
+
+    // Hook AMContra.exe's DirectInput key query functions so Steam Deck XInput
+    // buttons (A/B/X/Y, D-Pad, Left Stick, Start, Select/Coin, L3+R3) work
+    // seamlessly alongside keyboard input with zero dropped edges.
+    auto install_jmp5 = [](uintptr_t src_addr, void* dst_fn) -> bool {
+        auto* src = reinterpret_cast<uint8_t*>(src_addr);
+        DWORD prot = 0;
+        if (!VirtualProtect(src, 5, PAGE_EXECUTE_READWRITE, &prot)) return false;
+        const int32_t rel = static_cast<int32_t>(
+            reinterpret_cast<uintptr_t>(dst_fn) - (src_addr + 5));
+        src[0] = 0xE9;
+        std::memcpy(src + 1, &rel, sizeof(rel));
+        VirtualProtect(src, 5, prot, &prot);
+        return true;
+    };
+    const bool ok_kh = install_jmp5(0x0043A960u, reinterpret_cast<void*>(&hook_is_key_held));
+    const bool ok_kt = install_jmp5(0x0043A9A0u, reinterpret_cast<void*>(&hook_is_key_triggered));
+    {
+        char kbuf[128];
+        std::snprintf(kbuf, sizeof(kbuf), "Input hooks installed: KeyHeld=%d KeyTrig=%d",
+            ok_kh ? 1 : 0, ok_kt ? 1 : 0);
+        shim_log(kbuf);
+    }
+
+    // Bypass DATACHK5 (5-2503-0000: "The clock is un-setting up.") check on
+    // testmode.dat[0x36] at 0x00446192 (75 13 jne -> EB 13 jmp) for offline boot.
+    auto* clk_chk = reinterpret_cast<uint8_t*>(0x00446192u);
+    if (VirtualProtect(clk_chk, 2, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        if (clk_chk[0] == 0x75 && clk_chk[1] == 0x13) {
+            clk_chk[0] = 0xEB;
+            shim_log("Bypassed DATACHK5 clock-setup flag check at 0x00446192");
+        } else {
+            char cbuf[128];
+            std::snprintf(cbuf, sizeof(cbuf),
+                "0x00446192 unexpected bytes: %02x %02x", clk_chk[0], clk_chk[1]);
+            shim_log(cbuf);
+        }
+        VirtualProtect(clk_chk, 2, old_prot, &old_prot);
+    }
+}
+
+LONG WINAPI shim_vectored_handler(PEXCEPTION_POINTERS ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        auto* ctx = ep->ContextRecord;
+        // Guard known AMContra.exe 0x0043506d GDI font-size NULL write by
+        // jumping cleanly to the function epilogue (0x0043507f: pop/ret 8).
+        if (ctx->Eip == 0x0043506Du && ctx->Eax == 0) {
+            ctx->Eip = 0x0043507Fu;
+            shim_log("VEH cleanly exited 0x00434f00 epilogue");
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        static int s_av_count = 0;
+        if (s_av_count < 8) {
+            ++s_av_count;
+            const ULONG_PTR access_type = ep->ExceptionRecord->ExceptionInformation[0];
+            const ULONG_PTR fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "VEH AV #%d: eip=%08lx eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx op=%lu addr=%08lx",
+                s_av_count,
+                static_cast<unsigned long>(ctx->Eip),
+                static_cast<unsigned long>(ctx->Eax),
+                static_cast<unsigned long>(ctx->Ebx),
+                static_cast<unsigned long>(ctx->Ecx),
+                static_cast<unsigned long>(ctx->Edx),
+                static_cast<unsigned long>(ctx->Esi),
+                static_cast<unsigned long>(ctx->Edi),
+                static_cast<unsigned long>(access_type),
+                static_cast<unsigned long>(fault_addr));
+            shim_log(buf);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room XInput -> AMContra.exe DirectInput key-query hooks.
+// AMContra.exe reads player input via two __cdecl helpers:
+//   0x0043a960 bool is_key_held(uint32_t dik)
+//   0x0043a9a0 bool is_key_triggered(uint32_t dik)
+// backed by the 256-bit keyboard buffers at 0x005e1570 + 0x3C (cur) / +0x5C (prev).
+// Mapping verified from AMContra.exe table 0x0055cea8:
+//   P1: W(0x11) S(0x1F) A(0x1E) D(0x20) U(0x16) J(0x24) K(0x25) I(0x17) ENTER(0x1C)
+//   SYS: SPACE(0x39)=Coin, F1(0x3B)=Test
+// ---------------------------------------------------------------------------
+volatile LONG g_pad_held_bits = 0;
+volatile LONG g_pad_trig_pending = 0;
+
+enum PadMask : LONG {
+    kPmUp     = 1 << 0,
+    kPmDown   = 1 << 1,
+    kPmLeft   = 1 << 2,
+    kPmRight  = 1 << 3,
+    kPmShot   = 1 << 4, // X -> J (0x24)
+    kPmJump   = 1 << 5, // A -> K (0x25)
+    kPmSelect = 1 << 6, // B -> U (0x16)
+    kPmSpec   = 1 << 7, // Y -> I (0x17)
+    kPmStart  = 1 << 8, // Menu -> ENTER (0x1C)
+    kPmCoin   = 1 << 9, // View -> SPACE (0x39)
+    kPmTest   = 1 << 10 // L3+R3 -> F1 (0x3B)
+};
+
+LONG dik_to_pad_mask(uint32_t dik) {
+    switch (dik) {
+        case 0x11: case 0xC8: return kPmUp;     // W / Up
+        case 0x1F: case 0xD0: return kPmDown;   // S / Down
+        case 0x1E: case 0xCB: return kPmLeft;   // A / Left
+        case 0x20: case 0xCD: return kPmRight;  // D / Right
+        case 0x24: return kPmShot;              // J
+        case 0x25: return kPmJump;              // K
+        case 0x16: return kPmSelect;            // U
+        case 0x17: return kPmSpec;              // I
+        case 0x1C: return kPmStart;             // Enter
+        case 0x39: return kPmCoin;              // Space (Coin)
+        case 0x3B: return kPmTest;              // F1 (Test)
+        default:   return 0;
+    }
+}
+
+uint8_t __cdecl hook_is_key_held(uint32_t dik) {
+    if (dik >= 0xFF) return 0;
+    const uint8_t* mgr = reinterpret_cast<const uint8_t*>(0x005E1570u);
+    const bool di_held = ((mgr[0x3C + (dik >> 3)] >> (dik & 7)) & 1) != 0;
+    const LONG mask = dik_to_pad_mask(dik);
+    const bool pad_held = mask && ((g_pad_held_bits & mask) != 0);
+    return (di_held || pad_held) ? 1 : 0;
+}
+
+uint8_t __cdecl hook_is_key_triggered(uint32_t dik) {
+    if (dik >= 0xFF) return 0;
+    const uint8_t* mgr = reinterpret_cast<const uint8_t*>(0x005E1570u);
+    const uint8_t bit = static_cast<uint8_t>(1u << (dik & 7));
+    const bool di_trig = (mgr[0x3C + (dik >> 3)] & bit) != 0 &&
+                         (mgr[0x5C + (dik >> 3)] & bit) == 0;
+    const LONG mask = dik_to_pad_mask(dik);
+    bool pad_trig = false;
+    if (mask) {
+        const LONG prev = InterlockedAnd(&g_pad_trig_pending, ~mask);
+        pad_trig = (prev & mask) != 0;
+    }
+    return (di_trig || pad_trig) ? 1 : 0;
 }
 
 bool read_key(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+DWORD WINAPI exit_confirm_thread_proc(LPVOID);
+
 void poll_inputs() {
     std::memset(&g_input, 0, sizeof(g_input));
 
     XINPUT_STATE state{};
-    const bool has_pad = (XInputGetState(0, &state) == ERROR_SUCCESS);
+    const DWORD xres = XInputGetState(0, &state);
+    const bool has_pad = (xres == ERROR_SUCCESS);
+    if (!g_xinput_logged) {
+        g_xinput_logged = true;
+        char xbuf[128];
+        std::snprintf(xbuf, sizeof(xbuf), "XInputGetState(0) -> %lu (has_pad=%d)",
+            static_cast<unsigned long>(xres), has_pad ? 1 : 0);
+        shim_log(xbuf);
+    }
     const WORD btns = has_pad ? state.Gamepad.wButtons : 0;
     const SHORT lx = has_pad ? state.Gamepad.sThumbLX : 0;
     const SHORT ly = has_pad ? state.Gamepad.sThumbLY : 0;
+
+    if (btns != g_last_logged_btns) {
+        g_last_logged_btns = btns;
+        char bbuf[128];
+        std::snprintf(bbuf, sizeof(bbuf), "XInput buttons=0x%04x lx=%d ly=%d",
+            static_cast<unsigned int>(btns), static_cast<int>(lx), static_cast<int>(ly));
+        shim_log(bbuf);
+    }
 
     constexpr SHORT kDeadzone = 12000;
 
@@ -227,19 +625,53 @@ void poll_inputs() {
     const bool coin   = (btns & kPadBack)  || read_key('5');
     const bool test   = ((btns & (kPadLThumb | kPadRThumb)) == (kPadLThumb | kPadRThumb)) || read_key(VK_F1);
 
-    uint32_t bits = 0;
-    if (up)     bits |= (1u << 0);
-    if (down)   bits |= (1u << 1);
-    if (left)   bits |= (1u << 2);
-    if (right)  bits |= (1u << 3);
-    if (shoot)  bits |= (1u << 4);
-    if (jump)   bits |= (1u << 5);
-    if (select) bits |= (1u << 6);
-    if (start)  bits |= (1u << 7);
+    // P1 arcade HBHI mapping (AMContra.exe 0x004cdf84..0x004ce156):
+    //   0=Start, 1=Up, 2=Down, 3=Left, 4=Right, 5=Shot, 6=Jump, 7=Select
+    //   20=Coin1, 21=Coin2, 22=Service, 24=Test
+    if (start)  g_input.b[0] = 1;
+    if (right)  g_input.b[1] = 1;
+    if (left)   g_input.b[2] = 1;
+    if (down)   g_input.b[3] = 1;
+    if (up)     g_input.b[4] = 1;
+    if (shoot)  g_input.b[5] = 1;
+    if (jump)   g_input.b[6] = 1;
+    if (select) g_input.b[7] = 1;
 
-    uint32_t sys = 0;
-    if (test) sys |= (1u << 0);
-    if (coin) sys |= (1u << 1);
+    if (coin)   g_input.b[20] = 1;
+    if (test)   g_input.b[24] = 1;
+
+    // Update global XInput -> DIK state for 0x0043a960 / 0x0043a9a0 hooks.
+    LONG cur_mask = 0;
+    if (up)     cur_mask |= kPmUp;
+    if (down)   cur_mask |= kPmDown;
+    if (left)   cur_mask |= kPmLeft;
+    if (right)  cur_mask |= kPmRight;
+    if (shoot)  cur_mask |= kPmShot;
+    if (jump)   cur_mask |= kPmJump;
+    if (select) cur_mask |= kPmSelect;
+    if (btns & kPadY) cur_mask |= kPmSpec;
+    if (start)  cur_mask |= kPmStart;
+    if (coin)   cur_mask |= kPmCoin;
+    if (test)   cur_mask |= kPmTest;
+
+    const LONG prev_mask = InterlockedExchange(&g_pad_held_bits, cur_mask);
+    const LONG rising = cur_mask & ~prev_mask;
+    if (rising) {
+        InterlockedOr(&g_pad_trig_pending, rising);
+    }
+
+    // Pause/Exit confirmation combo: L1 + R1 opens an English OK/Cancel dialog.
+    const bool exit_combo =
+        ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
+    if (exit_combo && InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
+        shim_log("Exit confirmation combo pressed (L1+R1 / ESC)");
+        HANDLE dlg_th = CreateThread(nullptr, 0, exit_confirm_thread_proc, nullptr, 0, nullptr);
+        if (dlg_th) {
+            CloseHandle(dlg_th);
+        } else {
+            InterlockedExchange(&g_exit_dialog_open, 0);
+        }
+    }
 
     // Rising-edge coin insertion increments local coin stock (free offline play).
     if (coin && !g_prev_coin) {
@@ -247,9 +679,121 @@ void poll_inputs() {
         shim_log("Coin inserted (P1)");
     }
     g_prev_coin = coin;
+}
 
-    g_input.raw_buttons = bits;
-    g_input.system_buttons = sys;
+volatile LONG g_input_thread_run = 1;
+
+DWORD WINAPI exit_confirm_thread_proc(LPVOID) {
+    const DWORD pid = GetCurrentProcessId();
+    const DWORD self_tid = GetCurrentThreadId();
+    std::vector<HANDLE> suspended_threads;
+
+    // Suspend all other threads in the process so gameplay pauses cleanly
+    // while the confirmation dialog is open.
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == pid && te.th32ThreadID != self_tid) {
+                    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                    if (th) {
+                        if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                            suspended_threads.push_back(th);
+                        } else {
+                            CloseHandle(th);
+                        }
+                    }
+                }
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+
+    // Pass nullptr owner so MessageBoxA pumps its own queue without deadlocking
+    // against the suspended main window thread.
+    const int res = MessageBoxA(
+        nullptr,
+        "Game Paused\n\nExit Contra: Evolution?\nSelect OK to quit, or Cancel to resume playing.",
+        "Teknux Penguin",
+        MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON2);
+
+    // Resume all paused threads before exiting or returning to gameplay.
+    for (HANDLE th : suspended_threads) {
+        ResumeThread(th);
+        CloseHandle(th);
+    }
+
+    if (res == IDOK) {
+        shim_log("User confirmed exit from pause dialog");
+        HWND owner = (g_main_hwnd && IsWindow(g_main_hwnd)) ? g_main_hwnd : nullptr;
+        if (owner) {
+            PostMessageA(owner, WM_CLOSE, 0, 0);
+        } else {
+            ExitProcess(0);
+        }
+    } else {
+        shim_log("User resumed game from pause dialog");
+    }
+    InterlockedExchange(&g_exit_dialog_open, 0);
+    return 0;
+}
+
+DWORD WINAPI input_pump_thread_proc(LPVOID) {
+    uint8_t prev_slots[23]{};
+    int diag_ticks = 0;
+
+    while (InterlockedCompareExchange(&g_input_thread_run, 1, 1) == 1) {
+        Sleep(16); // ~60 Hz arcade polling
+
+        if (reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)) != 0x00400000u) {
+            break;
+        }
+
+        poll_inputs();
+
+        auto* ac_obj = *reinterpret_cast<uint8_t**>(0x005E22A0u);
+        if (!ac_obj) {
+            continue;
+        }
+
+        // Map 25-byte HBHI buffer directly into AMContra.exe's 23-slot button
+        // table (0xda=held, 0xf1=previous, 0xac=rising-edge trigger), matching
+        // AMContra.exe 0x004cdf54..0x004ce1a9.
+        uint8_t cur[23]{};
+        cur[0]  = g_input.b[0];   // 0xda: Start
+        cur[1]  = g_input.b[3];   // 0xdb: Down
+        cur[2]  = g_input.b[2];   // 0xdc: Left
+        cur[3]  = g_input.b[4];   // 0xdd: Up
+        cur[4]  = g_input.b[1];   // 0xde: Right
+        cur[5]  = g_input.b[5];   // 0xdf: Shot
+        cur[6]  = g_input.b[6];   // 0xe0: Jump
+        cur[7]  = g_input.b[7];   // 0xe1: Select
+        cur[20] = g_input.b[24];  // 0xee: Test
+        cur[21] = g_input.b[22];  // 0xef: Service
+        cur[22] = g_input.b[20];  // 0xf0: Coin 1
+
+        for (int i = 0; i < 23; ++i) {
+            ac_obj[0xF1 + i] = prev_slots[i];
+            ac_obj[0xDA + i] = cur[i];
+            ac_obj[0xAC + i] = (cur[i] != 0 && prev_slots[i] == 0) ? 1 : 0;
+            prev_slots[i] = cur[i];
+        }
+
+        // Periodic startup diagnostics (first ~10 seconds).
+        if (++diag_ticks % 125 == 0 && diag_ticks <= 625) {
+            const uint32_t state = *reinterpret_cast<uint32_t*>(ac_obj + 8);
+            const uint8_t skip_io = *reinterpret_cast<uint8_t*>(0x005E22A4u);
+            char buf[200];
+            std::snprintf(buf, sizeof(buf),
+                "PUMP t=%ds: ac_obj=%p state=%u skip=%u last_btns=0x%04x coins=%u",
+                diag_ticks / 62, static_cast<void*>(ac_obj), state, skip_io,
+                static_cast<unsigned int>(g_last_logged_btns), g_coin_stock[0]);
+            shim_log(buf);
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -277,6 +821,11 @@ void __cdecl shim_ac_io_end() {
 void __cdecl shim_ac_io_end_get_status() {}
 
 void __cdecl shim_ac_io_update() {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        shim_log("ac_io_update FIRST CALL!");
+    }
     poll_inputs();
 }
 
@@ -324,11 +873,21 @@ bool __cdecl shim_ac_io_hbhi_get_systemid(char* out_id) {
 
 // Controls
 bool __cdecl shim_ac_io_hbhi_update_control_status_buffer() {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        shim_log("ac_io_hbhi_update_control_status_buffer FIRST CALL!");
+    }
     poll_inputs();
     return true;
 }
 
 void __cdecl shim_ac_io_hbhi_get_control_status_buffer(void* out_buf) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        shim_log("ac_io_hbhi_get_control_status_buffer FIRST CALL!");
+    }
     if (out_buf) {
         std::memcpy(out_buf, &g_input, sizeof(g_input));
     }
@@ -391,11 +950,17 @@ bool __cdecl shim_ac_io_icca_get_uid(int, void* out_uid) {
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         shim_log("Teknux Penguin clean-room libacio.dll attached");
+        AddVectoredExceptionHandler(1, shim_vectored_handler);
         install_gdi_font_hooks();
-    } else if (reason == DLL_PROCESS_DETACH && g_log) {
-        shim_log("libacio.dll detached");
-        std::fclose(g_log);
-        g_log = nullptr;
+        HANDLE th = CreateThread(nullptr, 0, input_pump_thread_proc, nullptr, 0, nullptr);
+        if (th) CloseHandle(th);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        InterlockedExchange(&g_input_thread_run, 0);
+        if (g_log) {
+            shim_log("libacio.dll detached");
+            std::fclose(g_log);
+            g_log = nullptr;
+        }
     }
     return TRUE;
 }

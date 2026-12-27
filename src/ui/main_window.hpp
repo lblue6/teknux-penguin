@@ -43,8 +43,11 @@ private:
     std::vector<size_t> filtered_indices_;
 
     QListWidget* sidebar_nav_ = nullptr;
+    QLabel* screenshot_preview_ = nullptr;
+    QLabel* screenshot_caption_ = nullptr;
     SpotlightHeader* spotlight_ = nullptr;
     QLineEdit* search_box_ = nullptr;
+    QLabel* count_label_ = nullptr;
     QTableWidget* game_table_ = nullptr;
     QLabel* status_label_ = nullptr;
 };

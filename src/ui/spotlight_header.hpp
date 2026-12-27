@@ -8,8 +8,8 @@
 
 namespace parrotlichii::ui {
 
-/// Lichii-inspired Spotlight Hero Header displaying the selected arcade game,
-/// AMD/SteamOS compatibility status, and quick-launch actions.
+/// Spotlight Hero Header displaying the selected arcade game,
+/// platform/runner/AMD badges, and primary actions matching the Teknux Penguin layout.
 class SpotlightHeader final : public QFrame {
     Q_OBJECT
 
@@ -20,17 +20,16 @@ public:
 
 signals:
     void play_requested(const QString& game_id);
-    void test_menu_requested(const QString& game_id);
     void add_to_steam_requested(const QString& game_id);
 
 private:
     QString current_game_id_;
     QLabel* title_label_ = nullptr;
-    QLabel* subtitle_label_ = nullptr;
+    QLabel* platform_badge_ = nullptr;
+    QLabel* runner_badge_ = nullptr;
     QLabel* amd_badge_ = nullptr;
-    QLabel* notes_label_ = nullptr;
     QPushButton* play_btn_ = nullptr;
-    QPushButton* test_btn_ = nullptr;
+    QPushButton* setting_btn_ = nullptr;
     QPushButton* steam_btn_ = nullptr;
 };
 

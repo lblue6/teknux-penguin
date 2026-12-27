@@ -21,6 +21,7 @@
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPixmap>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QPushButton>
@@ -55,20 +56,39 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     root_layout->setContentsMargins(14, 14, 14, 14);
     root_layout->setSpacing(14);
 
-    // Left Sidebar (Lichii-inspired navigation)
+    // Left Sidebar (Teknux Penguin brand + navigation + screenshot slot + 2 actions)
     auto* sidebar = new QFrame(central);
     sidebar->setObjectName("Sidebar");
-    sidebar->setFixedWidth(steam_deck_mode ? 200 : 220);
+    sidebar->setFixedWidth(steam_deck_mode ? 210 : 236);
     auto* side_layout = new QVBoxLayout(sidebar);
-    side_layout->setContentsMargins(12, 14, 12, 14);
+    side_layout->setContentsMargins(14, 16, 14, 14);
     side_layout->setSpacing(10);
 
+    // Brand header row (icon + title + version)
+    auto* brand_row = new QHBoxLayout();
+    brand_row->setSpacing(10);
+
+    auto* logo_label = new QLabel(sidebar);
+    logo_label->setFixedSize(44, 44);
+    logo_label->setAlignment(Qt::AlignCenter);
+    const QPixmap logo_pix(":/splash/teknux_penguin_splash.png");
+    if (!logo_pix.isNull()) {
+        logo_label->setPixmap(logo_pix.scaled(44, 44, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+    }
+
+    auto* brand_text_col = new QVBoxLayout();
+    brand_text_col->setSpacing(2);
     auto* brand_title = new QLabel("TEKNUX PENGUIN", sidebar);
-    brand_title->setStyleSheet(QString("color: %1; font-size: 15px; font-weight: 800; letter-spacing: 1px;")
-        .arg(BrandPalette::kTeknoRed));
-    auto* brand_sub = new QLabel("Linux & SteamOS Arcade", sidebar);
+    brand_title->setStyleSheet(QString("color: %1; font-size: 14px; font-weight: 800; letter-spacing: 0.5px;")
+        .arg(BrandPalette::kTextPrimary));
+    auto* brand_sub = new QLabel("v1.2.0", sidebar);
     brand_sub->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;")
-        .arg(BrandPalette::kParrotBlue));
+        .arg(BrandPalette::kTextMuted));
+    brand_text_col->addWidget(brand_title);
+    brand_text_col->addWidget(brand_sub);
+
+    brand_row->addWidget(logo_label);
+    brand_row->addLayout(brand_text_col, 1);
 
     sidebar_nav_ = new QListWidget(sidebar);
     sidebar_nav_->addItems({
@@ -79,6 +99,23 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         "Light Gun / Shooter"
     });
     sidebar_nav_->setCurrentRow(0);
+    sidebar_nav_->setMaximumHeight(210);
+
+    // Screenshot preview slot (same UI font as the rest of the launcher)
+    screenshot_preview_ = new QLabel("No Screenshot", sidebar);
+    screenshot_preview_->setAlignment(Qt::AlignCenter);
+    screenshot_preview_->setFixedSize(steam_deck_mode ? 150 : 164, steam_deck_mode ? 190 : 210);
+    screenshot_preview_->setStyleSheet(QString(
+        "background: %1; border: 1px solid %2; border-radius: 6px; color: %3; font-size: 11px;")
+        .arg(BrandPalette::kBackground, BrandPalette::kBorder, BrandPalette::kTextMuted));
+
+    screenshot_caption_ = new QLabel("ScreenShot", sidebar);
+    screenshot_caption_->setAlignment(Qt::AlignCenter);
+    QFont caption_font = brand_title->font();
+    caption_font.setPointSize(11);
+    caption_font.setBold(true);
+    screenshot_caption_->setFont(caption_font);
+    screenshot_caption_->setStyleSheet(QString("color: %1;").arg(BrandPalette::kTextPrimary));
 
     auto* open_file_btn = new QPushButton("Open Game File / ZIP...", sidebar);
     open_file_btn->setObjectName("PlayButton");
@@ -86,17 +123,15 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
     scan_btn->setObjectName("SteamButton");
 
-    auto* bios_btn = new QPushButton("Set BIOS / Profiles...", sidebar);
-    auto* controls_btn = new QPushButton("Steam Deck Controls", sidebar);
-
-    side_layout->addWidget(brand_title);
-    side_layout->addWidget(brand_sub);
-    side_layout->addSpacing(6);
-    side_layout->addWidget(sidebar_nav_, 1);
+    side_layout->addLayout(brand_row);
+    side_layout->addSpacing(4);
+    side_layout->addWidget(sidebar_nav_);
+    side_layout->addStretch(1);
+    side_layout->addWidget(screenshot_preview_, 0, Qt::AlignHCenter);
+    side_layout->addWidget(screenshot_caption_, 0, Qt::AlignHCenter);
+    side_layout->addStretch(1);
     side_layout->addWidget(open_file_btn);
     side_layout->addWidget(scan_btn);
-    side_layout->addWidget(bios_btn);
-    side_layout->addWidget(controls_btn);
 
     // Main Content Area
     auto* content_layout = new QVBoxLayout();
@@ -107,17 +142,22 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     auto* toolbar = new QFrame(central);
     toolbar->setObjectName("ToolbarCard");
     auto* tool_layout = new QHBoxLayout(toolbar);
-    tool_layout->setContentsMargins(10, 8, 10, 8);
+    tool_layout->setContentsMargins(12, 8, 12, 8);
     tool_layout->setSpacing(10);
 
     search_box_ = new QLineEdit(toolbar);
-    search_box_->setPlaceholderText("Search title, platform, or genre...");
+    search_box_->setPlaceholderText("Search games...");
+
+    count_label_ = new QLabel("0 games found", toolbar);
+    count_label_->setStyleSheet(QString("color: %1; font-size: 12px; font-weight: 600;")
+        .arg(BrandPalette::kTextMuted));
 
     tool_layout->addWidget(search_box_, 1);
+    tool_layout->addWidget(count_label_);
 
     game_table_ = new QTableWidget(central);
     game_table_->setColumnCount(5);
-    game_table_->setHorizontalHeaderLabels({"Title", "Platform", "Runner", "Year", "AMD"});
+    game_table_->setHorizontalHeaderLabels({"TITLE", "PLATFORM", "RUNNER", "YEAR", "AMD"});
     game_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     game_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     game_table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -146,9 +186,6 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
 
     connect(spotlight_, &SpotlightHeader::play_requested, this, [this](const QString& id) {
         handle_launch(id, false);
-    });
-    connect(spotlight_, &SpotlightHeader::test_menu_requested, this, [this](const QString& id) {
-        handle_launch(id, true);
     });
     connect(spotlight_, &SpotlightHeader::add_to_steam_requested, this, [this](const QString& id) {
         const auto* game = find_game(id);
@@ -205,33 +242,6 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
         status_label_->setText(QString("Matched %1 installed game(s)  |  %2").arg(found).arg(bios_state));
         apply_filters();
-    });
-
-    connect(bios_btn, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(
-            this, "Select BIOS (EmuMediaBoard) or TeknoParrotUi Folder");
-        if (dir.isEmpty()) {
-            return;
-        }
-        const std::filesystem::path chosen(dir.toStdString());
-        if (std::filesystem::exists(chosen / "GameProfiles")) {
-            teknoparrot_root_ = dir;
-            settings_.teknoparrot_root = dir.toStdString();
-        }
-        settings_.bios_dir = dir.toStdString();
-        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
-        load_library();
-    });
-
-    connect(controls_btn, &QPushButton::clicked, this, [this]() {
-        const auto rt = backend::WineLocator::detect_best_runtime();
-        QString text = QString("Runtime: %1\n\nDefault Steam Deck Arcade Layout:\n")
-            .arg(rt.found ? QString::fromStdString(rt.display_name) : "Not detected (install Proton/Wine)");
-        for (const auto& b : core::DeckKeymap::default_player1_bindings()) {
-            text += QString("• %1  →  %2\n")
-                .arg(QString::fromStdString(b.friendly_label), QString::fromStdString(b.deck_control));
-        }
-        QMessageBox::information(this, "Steam Deck Controls — Teknux Penguin", text);
     });
 }
 
@@ -312,6 +322,10 @@ void MainWindow::apply_filters() {
         game_table_->setItem(static_cast<int>(row), 2, runner_item);
         game_table_->setItem(static_cast<int>(row), 3, year_item);
         game_table_->setItem(static_cast<int>(row), 4, amd_item);
+    }
+
+    if (count_label_) {
+        count_label_->setText(QString("%1 games found").arg(filtered_indices_.size()));
     }
 
     if (!filtered_indices_.empty()) {

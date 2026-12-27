@@ -59,6 +59,11 @@ QString build_application_stylesheet(bool steam_deck_mode) {
         QPushButton#SteamButton:hover {
             background-color: %10;
         }
+        QPushButton#SettingButton, QPushButton#SettingButton:disabled {
+            background-color: %3;
+            border: 1px solid %4;
+            color: %6;
+        }
         QListWidget, QTableWidget {
             background-color: %2;
             border: 1px solid %4;
