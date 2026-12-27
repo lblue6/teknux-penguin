@@ -39,7 +39,9 @@ std::string find_in_path(const std::string& binary_name) {
     return {};
 }
 
-RuntimeInfo scan_proton_root(const std::filesystem::path& root) {
+RuntimeInfo scan_proton_root(
+    const std::filesystem::path& root,
+    const std::string& preferred_name) {
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec)) {
         return {};
@@ -51,14 +53,22 @@ RuntimeInfo scan_proton_root(const std::filesystem::path& root) {
         }
         const auto proton_bin = entry.path() / "proton";
         if (std::filesystem::is_regular_file(proton_bin, ec)) {
+            if (!preferred_name.empty() && entry.path().filename().string() == preferred_name) {
+                RuntimeInfo info;
+                info.found = true;
+                info.is_proton = true;
+                info.executable_path = proton_bin.string();
+                info.display_name = preferred_name;
+                return info;
+            }
             candidates.push_back(entry.path());
         }
     }
-    if (candidates.empty()) {
+    if (!preferred_name.empty() || candidates.empty()) {
         return {};
     }
     // Prefer "Proton-GE Latest" first, otherwise sort descending by name so newer
-    // GE-Proton versions (e.g. GE-Proton11-5) win over older ones (GE-Proton8-30).
+    // GE-Proton versions (e.g. GE-Proton11-5) win over older ones.
     std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
         const std::string na = a.filename().string();
         const std::string nb = b.filename().string();
@@ -77,7 +87,7 @@ RuntimeInfo scan_proton_root(const std::filesystem::path& root) {
 
 } // namespace
 
-RuntimeInfo WineLocator::detect_best_runtime() {
+RuntimeInfo WineLocator::detect_best_runtime(const std::string& preferred_name) {
     const char* home = std::getenv("HOME");
     if (home != nullptr && home[0] != '\0') {
         const std::filesystem::path h(home);
@@ -87,8 +97,15 @@ RuntimeInfo WineLocator::detect_best_runtime() {
             h / ".local/share/Steam/steamapps/common",
             h / ".steam/steam/steamapps/common"
         };
+        if (!preferred_name.empty()) {
+            for (const auto& dir : proton_dirs) {
+                if (auto found = scan_proton_root(dir, preferred_name); found.found) {
+                    return found;
+                }
+            }
+        }
         for (const auto& dir : proton_dirs) {
-            if (auto found = scan_proton_root(dir); found.found) {
+            if (auto found = scan_proton_root(dir, ""); found.found) {
                 return found;
             }
         }

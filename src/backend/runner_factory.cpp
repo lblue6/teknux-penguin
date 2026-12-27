@@ -106,7 +106,9 @@ public:
             return cmd;
         }
 
-        const auto runtime = WineLocator::detect_best_runtime();
+        // Pin GE-Proton8-30 for Contra: Evolution where libavs-win32 finishes booting cleanly.
+        const std::string preferred = (request.game.id == "Contra") ? "GE-Proton8-30" : "";
+        const auto runtime = WineLocator::detect_best_runtime(preferred);
         if (!runtime.found) {
             cmd.error_message = "Proton or Wine was not found on this system. Install Proton-GE or Wine on SteamOS.";
             return cmd;
@@ -123,7 +125,10 @@ public:
         cmd.working_directory = game_dir.string();
         cmd.runner_name = "Teknux Engine (" + runtime.display_name + ")";
 
-        const std::string prefix = WineLocator::prefix_for_game(request.game.id);
+        const std::string prefix_id = (request.game.id == "Contra" && runtime.display_name == "GE-Proton8-30")
+            ? "Contra830"
+            : request.game.id;
+        const std::string prefix = WineLocator::prefix_for_game(prefix_id);
         std::error_code ec;
         std::filesystem::create_directories(prefix, ec);
 

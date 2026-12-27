@@ -17,8 +17,10 @@ struct RuntimeInfo {
 class WineLocator {
 public:
     /// Searches Proton-GE (compatibilitytools.d), official Steam Proton, and
-    /// finally system wine on PATH.
-    [[nodiscard]] static RuntimeInfo detect_best_runtime();
+    /// finally system wine on PATH. When `preferred_name` is non-empty, returns
+    /// that exact Proton directory if installed.
+    [[nodiscard]] static RuntimeInfo detect_best_runtime(
+        const std::string& preferred_name = "");
 
     /// Returns a writable, per-game Wine/Proton prefix path under XDG data storage.
     [[nodiscard]] static std::string prefix_for_game(const std::string& game_id);
