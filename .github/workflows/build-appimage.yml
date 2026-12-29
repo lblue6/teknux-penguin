@@ -38,6 +38,7 @@ jobs:
           gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
             shims/lindbergh/libsegaapi.c \
             -o shims/lindbergh/build/libsegaapi.so \
+            -ldl -lpthread -lm \
             -Wl,-soname,libsegaapi.so
           gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
             shims/lindbergh/liblindbergh_hook.c \

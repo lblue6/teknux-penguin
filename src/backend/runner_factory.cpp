@@ -83,6 +83,13 @@ void install_bundled_shim_if_available(
     if (backup_existing && std::filesystem::exists(dst, ec) && !std::filesystem::exists(backup, ec)) {
         std::filesystem::copy_file(dst, backup, ec);
     }
+    if (std::filesystem::exists(dst, ec)) {
+        std::filesystem::permissions(
+            dst,
+            std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::add,
+            ec);
+    }
     std::filesystem::copy_file(
         shim_src, dst, std::filesystem::copy_options::overwrite_existing, ec);
 }
@@ -182,8 +189,11 @@ public:
             cmd.environment.emplace_back("WINEPREFIX", prefix);
         }
 
-        // Load our local libacio.dll shim directly inside Wine/Proton.
+        // Load our local libacio.dll shim directly inside Wine/Proton and pass
+        // launcher-managed Free Play + universal host exit dialog flags.
         cmd.environment.emplace_back("WINEDLLOVERRIDES", "libacio=n,b");
+        cmd.environment.emplace_back("TEKNUX_FREEPLAY", request.free_play ? "1" : "0");
+        cmd.environment.emplace_back("TEKNUX_HOST_EXIT_DIALOG", "1");
         cmd.arguments.push_back(request.game.detected_executable_path);
         if (request.test_menu && !request.game.test_menu_parameter.empty()) {
             cmd.arguments.push_back(request.game.test_menu_parameter);
@@ -243,16 +253,8 @@ public:
                 cmd.arguments.push_back(std::to_string(request.target_width));
                 cmd.arguments.push_back("-H");
                 cmd.arguments.push_back(std::to_string(request.target_height));
-                cmd.arguments.push_back("-w");
-                cmd.arguments.push_back("640");
-                cmd.arguments.push_back("-h");
-                cmd.arguments.push_back("480");
                 cmd.arguments.push_back("-S");
                 cmd.arguments.push_back("fit");
-                if (request.enable_fsr) {
-                    cmd.arguments.push_back("-F");
-                    cmd.arguments.push_back("fsr");
-                }
                 if (request.fullscreen) {
                     cmd.arguments.push_back("-f");
                 }
@@ -266,7 +268,12 @@ public:
             cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
             // Bare filename avoids ld.so splitting on spaces inside game folder names.
             cmd.arguments.push_back("LD_PRELOAD=liblindbergh_hook.so");
+            cmd.arguments.push_back(request.free_play ? "TEKNUX_FREEPLAY=1" : "TEKNUX_FREEPLAY=0");
+            cmd.arguments.push_back("TEKNUX_HOST_EXIT_DIALOG=1");
             cmd.arguments.push_back(request.game.detected_executable_path);
+            if (request.free_play) {
+                cmd.arguments.push_back("-freeplay");
+            }
             if (request.test_menu && !request.game.test_menu_parameter.empty()) {
                 cmd.arguments.push_back(request.game.test_menu_parameter);
             }

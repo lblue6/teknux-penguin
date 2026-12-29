@@ -660,10 +660,18 @@ void poll_inputs() {
         InterlockedOr(&g_pad_trig_pending, rising);
     }
 
-    // Pause/Exit confirmation combo: L1 + R1 opens an English OK/Cancel dialog.
+    // Pause/Exit confirmation combo: when TEKNUX_HOST_EXIT_DIALOG=1, Teknux Penguin's
+    // universal Qt6 pause/exit overlay handles L1 + R1 for all games; otherwise fall
+    // back to this shim's built-in themed Win32 dialog.
+    static int host_exit_dialog = -1;
+    if (host_exit_dialog < 0) {
+        char env_buf[8]{};
+        const DWORD len = GetEnvironmentVariableA("TEKNUX_HOST_EXIT_DIALOG", env_buf, sizeof(env_buf));
+        host_exit_dialog = (len > 0 && env_buf[0] == '1') ? 1 : 0;
+    }
     const bool exit_combo =
         ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
-    if (exit_combo && InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
+    if (!host_exit_dialog && exit_combo && InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
         shim_log("Exit confirmation combo pressed (L1+R1 / ESC)");
         HANDLE dlg_th = CreateThread(nullptr, 0, exit_confirm_thread_proc, nullptr, 0, nullptr);
         if (dlg_th) {
@@ -673,7 +681,16 @@ void poll_inputs() {
         }
     }
 
-    // Rising-edge coin insertion increments local coin stock (free offline play).
+    // Rising-edge coin insertion increments local coin stock (View/Back or key 5).
+    static int free_play_env = -1;
+    if (free_play_env < 0) {
+        char env_buf[8]{};
+        const DWORD len = GetEnvironmentVariableA("TEKNUX_FREEPLAY", env_buf, sizeof(env_buf));
+        free_play_env = (len > 0 && env_buf[0] == '1') ? 1 : 0;
+    }
+    if (free_play_env && g_coin_stock[0] == 0) {
+        g_coin_stock[0] = 9;
+    }
     if (coin && !g_prev_coin) {
         g_coin_stock[0] += 1;
         shim_log("Coin inserted (P1)");

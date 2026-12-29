@@ -21,6 +21,7 @@ public:
 
 signals:
     void play_requested(const QString& game_id);
+    void settings_requested();
     void add_to_steam_requested(const QString& game_id);
 
 protected:

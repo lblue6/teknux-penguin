@@ -62,6 +62,8 @@ if(PARROTLICHII_BUILD_GUI)
     add_executable(parrotlichii
         src/ui/theme.cpp
         src/ui/spotlight_header.cpp
+        src/ui/settings_dialog.cpp
+        src/ui/pause_exit_dialog.cpp
         src/ui/main_window.cpp
         src/ui/main.cpp
         resources.qrc

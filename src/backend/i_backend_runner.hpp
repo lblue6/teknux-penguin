@@ -13,6 +13,7 @@ struct LaunchRequest {
     core::GameEntry game;
     std::string teknoparrot_root;
     bool test_menu = false;
+    bool free_play = false;
     bool fullscreen = true;
     bool prefer_direct_wine = false;
     bool use_gamescope = false;

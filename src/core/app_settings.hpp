@@ -12,6 +12,7 @@ struct AppSettings {
     std::string bios_dir;
     std::string last_games_dir;
     bool prefer_direct_wine = false;
+    bool free_play = false;
 
     /// Saves settings atomically to a key=value file.
     bool save(const std::string& file_path) const;

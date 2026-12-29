@@ -122,8 +122,7 @@ SpotlightHeader::SpotlightHeader(QWidget* parent)
     setting_btn_->setFont(play_btn_->font());
     setting_btn_->setIcon(make_gear_icon(QColor(BrandPalette::kTextPrimary), 16));
     setting_btn_->setIconSize(QSize(16, 16));
-    // Intentionally inactive placeholder until BIOS and Steam Deck controls move inside.
-    setting_btn_->setEnabled(false);
+    setting_btn_->setEnabled(true);
 
     steam_btn_ = new QPushButton("+ Add to Steam", this);
     steam_btn_->setObjectName("SteamButton");
@@ -142,6 +141,9 @@ SpotlightHeader::SpotlightHeader(QWidget* parent)
         if (!current_game_id_.isEmpty()) {
             emit play_requested(current_game_id_);
         }
+    });
+    connect(setting_btn_, &QPushButton::clicked, this, [this]() {
+        emit settings_requested();
     });
     connect(steam_btn_, &QPushButton::clicked, this, [this]() {
         if (!current_game_id_.isEmpty()) {

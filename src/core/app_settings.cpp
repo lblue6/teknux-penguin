@@ -48,7 +48,8 @@ bool AppSettings::save(const std::string& file_path) const {
     out << "teknoparrot_root=" << teknoparrot_root << '\n'
         << "bios_dir=" << bios_dir << '\n'
         << "last_games_dir=" << last_games_dir << '\n'
-        << "prefer_direct_wine=" << (prefer_direct_wine ? "1" : "0") << '\n';
+        << "prefer_direct_wine=" << (prefer_direct_wine ? "1" : "0") << '\n'
+        << "free_play=" << (free_play ? "1" : "0") << '\n';
     out.close();
 
     if (!out) {
@@ -86,6 +87,8 @@ AppSettings AppSettings::load(const std::string& file_path) {
             settings.last_games_dir = val;
         } else if (key == "prefer_direct_wine") {
             settings.prefer_direct_wine = (val == "1" || val == "true");
+        } else if (key == "free_play") {
+            settings.free_play = (val == "1" || val == "true");
         }
     }
     return settings;

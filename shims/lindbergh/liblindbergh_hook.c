@@ -71,12 +71,375 @@ LIND_API int glutEnterGameMode(void) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Native 640x480 Virtual Arcade FBO -> 4:3 Fullscreen Pillarbox Presenter
+// ---------------------------------------------------------------------------
+// After Burner Climax authors its 2D AET HUD layers, ranking tables, title
+// logos, and glCopyTexSubImage2D post-process passes strictly for 640x480 (4:3).
+// Rendering all game passes into a dedicated 640x480 RGBA8 + D24S8 FBO and
+// presenting it as a centered 4:3 quad (e.g. 1066x800 on 1280x800) with pure
+// black pillarbox bars guarantees 100% pixel-aligned HUD + authentic 4:3
+// arcade aspect ratio regardless of host window/fullscreen resolution.
+#define ARCADE_FB_W 640
+#define ARCADE_FB_H 480
+
+#define GL_FRAMEBUFFER_EXT              0x8D40u
+#define GL_RENDERBUFFER_EXT             0x8D41u
+#define GL_COLOR_ATTACHMENT0_EXT        0x8CE0u
+#define GL_DEPTH_ATTACHMENT_EXT         0x8D00u
+#define GL_STENCIL_ATTACHMENT_EXT       0x8D20u
+#define GL_DEPTH24_STENCIL8_EXT         0x88F0u
+#define GL_FRAMEBUFFER_COMPLETE_EXT     0x8CD5u
+
+typedef void (*GlGenFramebuffersEXTFn)(int, uint32_t*);
+typedef void (*GlBindFramebufferEXTFn)(uint32_t, uint32_t);
+typedef void (*GlFramebufferTexture2DEXTFn)(uint32_t, uint32_t, uint32_t, uint32_t, int);
+typedef uint32_t (*GlCheckFramebufferStatusEXTFn)(uint32_t);
+typedef void (*GlGenRenderbuffersEXTFn)(int, uint32_t*);
+typedef void (*GlBindRenderbufferEXTFn)(uint32_t, uint32_t);
+typedef void (*GlRenderbufferStorageEXTFn)(uint32_t, uint32_t, int, int);
+typedef void (*GlFramebufferRenderbufferEXTFn)(uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*GlViewportFn)(int, int, int, int);
+
+static GlBindFramebufferEXTFn g_real_glBindFramebufferEXT = NULL;
+static GlViewportFn           g_real_glViewport           = NULL;
+
+static uint32_t      g_arcade_fbo        = 0;
+static uint32_t      g_arcade_tex        = 0;
+static uint32_t      g_arcade_ds_rb      = 0;
+static uint32_t      g_current_fbo       = 0;
+static int           g_in_present        = 0;
+static int           g_on_main_drawable  = 1;
+static unsigned long g_main_drawable     = 0;
+static int           g_host_win_w        = 1280;
+static int           g_host_win_h        = 800;
+
+static void lock_internal_screen_640x480(void) {
+    // Keep -sc disabled and lock ScreenInfo to 640x480 (scale 1.0 x 1.0).
+    *(volatile uint8_t*)0x08346161u &= (uint8_t)~0x04u;
+    *(volatile float*)0x09657950u = (float)ARCADE_FB_W;
+    *(volatile float*)0x09657954u = (float)ARCADE_FB_H;
+    *(volatile float*)0x09657960u = (float)ARCADE_FB_W / (float)ARCADE_FB_H;
+    *(volatile float*)0x09657964u = 1.0f;
+    *(volatile float*)0x09657968u = 1.0f;
+}
+
+static void init_virtual_arcade_fbo_if_needed(void) {
+    if (g_arcade_fbo != 0) {
+        return;
+    }
+    if (!g_real_glBindFramebufferEXT) {
+        g_real_glBindFramebufferEXT =
+            (GlBindFramebufferEXTFn)dlsym(RTLD_NEXT, "glBindFramebufferEXT");
+    }
+    GlGenFramebuffersEXTFn fn_gen_fb =
+        (GlGenFramebuffersEXTFn)dlsym(RTLD_NEXT, "glGenFramebuffersEXT");
+    GlFramebufferTexture2DEXTFn fn_fb_tex =
+        (GlFramebufferTexture2DEXTFn)dlsym(RTLD_NEXT, "glFramebufferTexture2DEXT");
+    GlCheckFramebufferStatusEXTFn fn_check_fb =
+        (GlCheckFramebufferStatusEXTFn)dlsym(RTLD_NEXT, "glCheckFramebufferStatusEXT");
+    GlGenRenderbuffersEXTFn fn_gen_rb =
+        (GlGenRenderbuffersEXTFn)dlsym(RTLD_NEXT, "glGenRenderbuffersEXT");
+    GlBindRenderbufferEXTFn fn_bind_rb =
+        (GlBindRenderbufferEXTFn)dlsym(RTLD_NEXT, "glBindRenderbufferEXT");
+    GlRenderbufferStorageEXTFn fn_rb_storage =
+        (GlRenderbufferStorageEXTFn)dlsym(RTLD_NEXT, "glRenderbufferStorageEXT");
+    GlFramebufferRenderbufferEXTFn fn_fb_rb =
+        (GlFramebufferRenderbufferEXTFn)dlsym(RTLD_NEXT, "glFramebufferRenderbufferEXT");
+
+    void (*fn_gen_tex)(int, uint32_t*) =
+        (void (*)(int, uint32_t*))dlsym(RTLD_NEXT, "glGenTextures");
+    void (*fn_bind_tex)(uint32_t, uint32_t) =
+        (void (*)(uint32_t, uint32_t))dlsym(RTLD_NEXT, "glBindTexture");
+    void (*fn_tex_img2d)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) =
+        (void (*)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*))
+        dlsym(RTLD_NEXT, "glTexImage2D");
+    void (*fn_tex_parami)(uint32_t, uint32_t, int) =
+        (void (*)(uint32_t, uint32_t, int))dlsym(RTLD_NEXT, "glTexParameteri");
+    unsigned long (*fn_cur_drawable)(void) =
+        (unsigned long (*)(void))dlsym(RTLD_NEXT, "glXGetCurrentDrawable");
+
+    if (!g_real_glBindFramebufferEXT || !fn_gen_fb || !fn_fb_tex || !fn_check_fb ||
+        !fn_gen_rb || !fn_bind_rb || !fn_rb_storage || !fn_fb_rb ||
+        !fn_gen_tex || !fn_bind_tex || !fn_tex_img2d || !fn_tex_parami) {
+        hook_log("WARNING: FBO entry points missing; falling back to default backbuffer");
+        return;
+    }
+
+    if (fn_cur_drawable && g_main_drawable == 0) {
+        g_main_drawable = fn_cur_drawable();
+    }
+
+    fn_gen_tex(1, &g_arcade_tex);
+    fn_bind_tex(0x0DE1u /* GL_TEXTURE_2D */, g_arcade_tex);
+    fn_tex_parami(0x0DE1u, 0x2801u /* GL_TEXTURE_MIN_FILTER */, 0x2601 /* GL_LINEAR */);
+    fn_tex_parami(0x0DE1u, 0x2800u /* GL_TEXTURE_MAG_FILTER */, 0x2601 /* GL_LINEAR */);
+    fn_tex_parami(0x0DE1u, 0x2802u /* GL_TEXTURE_WRAP_S */, 0x812F /* GL_CLAMP_TO_EDGE */);
+    fn_tex_parami(0x0DE1u, 0x2803u /* GL_TEXTURE_WRAP_T */, 0x812F /* GL_CLAMP_TO_EDGE */);
+    fn_tex_img2d(0x0DE1u, 0, 0x8058 /* GL_RGBA8 */, ARCADE_FB_W, ARCADE_FB_H, 0,
+                 0x1908u /* GL_RGBA */, 0x1401u /* GL_UNSIGNED_BYTE */, NULL);
+    fn_bind_tex(0x0DE1u, 0);
+
+    fn_gen_rb(1, &g_arcade_ds_rb);
+    fn_bind_rb(GL_RENDERBUFFER_EXT, g_arcade_ds_rb);
+    fn_rb_storage(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, ARCADE_FB_W, ARCADE_FB_H);
+    fn_bind_rb(GL_RENDERBUFFER_EXT, 0);
+
+    fn_gen_fb(1, &g_arcade_fbo);
+    g_real_glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, g_arcade_fbo);
+    fn_fb_tex(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, 0x0DE1u, g_arcade_tex, 0);
+    fn_fb_rb(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, g_arcade_ds_rb);
+    fn_fb_rb(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, g_arcade_ds_rb);
+
+    uint32_t status = fn_check_fb(GL_FRAMEBUFFER_EXT);
+    g_current_fbo = g_arcade_fbo;
+
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+        "Virtual 640x480 4:3 FBO ready (fbo=%u tex=%u status=0x%x)",
+        g_arcade_fbo, g_arcade_tex, status);
+    hook_log(buf);
+
+    if (status != GL_FRAMEBUFFER_COMPLETE_EXT) {
+        g_real_glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+        g_arcade_fbo = 0;
+        g_current_fbo = 0;
+    } else {
+        if (!g_real_glViewport) {
+            g_real_glViewport = (GlViewportFn)dlsym(RTLD_NEXT, "glViewport");
+        }
+        if (g_real_glViewport) {
+            g_real_glViewport(0, 0, ARCADE_FB_W, ARCADE_FB_H);
+        }
+    }
+}
+
+LIND_API void glBindFramebufferEXT(uint32_t target, uint32_t framebuffer) {
+    if (!g_real_glBindFramebufferEXT) {
+        g_real_glBindFramebufferEXT =
+            (GlBindFramebufferEXTFn)dlsym(RTLD_NEXT, "glBindFramebufferEXT");
+    }
+    if (!g_in_present && g_on_main_drawable && g_arcade_fbo != 0 && framebuffer == 0) {
+        framebuffer = g_arcade_fbo;
+    }
+    g_current_fbo = framebuffer;
+    if (g_real_glBindFramebufferEXT) {
+        g_real_glBindFramebufferEXT(target, framebuffer);
+    }
+}
+
+LIND_API void glDrawBuffer(uint32_t mode) {
+    static void (*real_fn)(uint32_t) = NULL;
+    if (!real_fn) {
+        real_fn = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glDrawBuffer");
+    }
+    if (!g_in_present && g_on_main_drawable && g_arcade_fbo != 0 &&
+        g_current_fbo == g_arcade_fbo && (mode == 0x0405u || mode == 0x0404u)) {
+        mode = GL_COLOR_ATTACHMENT0_EXT;
+    }
+    if (real_fn) {
+        real_fn(mode);
+    }
+}
+
+LIND_API void glReadBuffer(uint32_t mode) {
+    static void (*real_fn)(uint32_t) = NULL;
+    if (!real_fn) {
+        real_fn = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glReadBuffer");
+    }
+    if (!g_in_present && g_on_main_drawable && g_arcade_fbo != 0 &&
+        g_current_fbo == g_arcade_fbo && (mode == 0x0405u || mode == 0x0404u)) {
+        mode = GL_COLOR_ATTACHMENT0_EXT;
+    }
+    if (real_fn) {
+        real_fn(mode);
+    }
+}
+
+LIND_API int glXMakeCurrent(void* dpy, unsigned long drawable, void* ctx) {
+    static int (*real_fn)(void*, unsigned long, void*) = NULL;
+    if (!real_fn) {
+        real_fn = (int (*)(void*, unsigned long, void*))dlsym(RTLD_NEXT, "glXMakeCurrent");
+    }
+    int res = real_fn ? real_fn(dpy, drawable, ctx) : 0;
+    if (res && ctx != NULL) {
+        if (g_main_drawable == 0 && drawable != 0) {
+            g_main_drawable = drawable;
+        }
+        g_on_main_drawable = (drawable == g_main_drawable) ? 1 : 0;
+        if (g_arcade_fbo != 0 && g_real_glBindFramebufferEXT) {
+            uint32_t target_fb = g_on_main_drawable ? g_arcade_fbo : 0u;
+            g_current_fbo = target_fb;
+            g_real_glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, target_fb);
+        }
+    }
+    return res;
+}
+
+// Intercepts reshape_callback(int w, int h) at 0x08060ab8 so host window
+// resizes (e.g. 1280x800 fullscreen or 1280x718 KDE maximize) update our 4:3
+// pillarbox presenter without ever altering abc's internal 640x480 HUD layout.
+static void hook_reshape_callback(int w, int h) {
+    if (w > 0 && h > 0) {
+        g_host_win_w = w;
+        g_host_win_h = h;
+    }
+    lock_internal_screen_640x480();
+    init_virtual_arcade_fbo_if_needed();
+    if (g_real_glViewport) {
+        g_real_glViewport(0, 0, ARCADE_FB_W, ARCADE_FB_H);
+    }
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+        "hook_reshape_callback(host=%dx%d -> internal locked 640x480 4:3)",
+        g_host_win_w, g_host_win_h);
+    hook_log(buf);
+}
+
+static void present_arcade_fbo_4x3(void) {
+    if (g_arcade_fbo == 0 || g_arcade_tex == 0 || !g_real_glBindFramebufferEXT || !g_real_glViewport) {
+        return;
+    }
+
+    static void (*fn_push_attrib)(uint32_t)       = NULL;
+    static void (*fn_pop_attrib)(void)            = NULL;
+    static void (*fn_get_iv)(uint32_t, int*)      = NULL;
+    static void (*fn_active_tex)(uint32_t)        = NULL;
+    static void (*fn_matrix_mode)(uint32_t)       = NULL;
+    static void (*fn_push_matrix)(void)           = NULL;
+    static void (*fn_pop_matrix)(void)            = NULL;
+    static void (*fn_load_identity)(void)         = NULL;
+    static void (*fn_enable)(uint32_t)            = NULL;
+    static void (*fn_disable)(uint32_t)           = NULL;
+    static void (*fn_bind_tex)(uint32_t, uint32_t)= NULL;
+    static void (*fn_tex_envi)(uint32_t, uint32_t, int) = NULL;
+    static void (*fn_clear_color)(float, float, float, float) = NULL;
+    static void (*fn_clear)(uint32_t)             = NULL;
+    static void (*fn_color4f)(float, float, float, float) = NULL;
+    static void (*fn_begin)(uint32_t)             = NULL;
+    static void (*fn_end)(void)                   = NULL;
+    static void (*fn_texcoord2f)(float, float)    = NULL;
+    static void (*fn_vertex2f)(float, float)      = NULL;
+
+    if (!fn_push_attrib) {
+        fn_push_attrib   = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glPushAttrib");
+        fn_pop_attrib    = (void (*)(void))dlsym(RTLD_NEXT, "glPopAttrib");
+        fn_get_iv        = (void (*)(uint32_t, int*))dlsym(RTLD_NEXT, "glGetIntegerv");
+        fn_active_tex    = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glActiveTexture");
+        fn_matrix_mode   = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glMatrixMode");
+        fn_push_matrix   = (void (*)(void))dlsym(RTLD_NEXT, "glPushMatrix");
+        fn_pop_matrix    = (void (*)(void))dlsym(RTLD_NEXT, "glPopMatrix");
+        fn_load_identity = (void (*)(void))dlsym(RTLD_NEXT, "glLoadIdentity");
+        fn_enable        = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glEnable");
+        fn_disable       = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glDisable");
+        fn_bind_tex      = (void (*)(uint32_t, uint32_t))dlsym(RTLD_NEXT, "glBindTexture");
+        fn_tex_envi      = (void (*)(uint32_t, uint32_t, int))dlsym(RTLD_NEXT, "glTexEnvi");
+        fn_clear_color   = (void (*)(float, float, float, float))dlsym(RTLD_NEXT, "glClearColor");
+        fn_clear         = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glClear");
+        fn_color4f       = (void (*)(float, float, float, float))dlsym(RTLD_NEXT, "glColor4f");
+        fn_begin         = (void (*)(uint32_t))dlsym(RTLD_NEXT, "glBegin");
+        fn_end           = (void (*)(void))dlsym(RTLD_NEXT, "glEnd");
+        fn_texcoord2f    = (void (*)(float, float))dlsym(RTLD_NEXT, "glTexCoord2f");
+        fn_vertex2f      = (void (*)(float, float))dlsym(RTLD_NEXT, "glVertex2f");
+    }
+
+    g_in_present = 1;
+    g_real_glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+
+    fn_push_attrib(0x000FFFFFu /* GL_ALL_ATTRIB_BITS */);
+
+    int prev_mm = 0x1700;
+    int prev_tex = 0;
+    fn_get_iv(0x0BA0u /* GL_MATRIX_MODE */, &prev_mm);
+    if (fn_active_tex) {
+        fn_active_tex(0x84C0u /* GL_TEXTURE0 */);
+    }
+    fn_get_iv(0x8069u /* GL_TEXTURE_BINDING_2D */, &prev_tex);
+
+    fn_matrix_mode(0x1701u /* GL_PROJECTION */);
+    fn_push_matrix();
+    fn_load_identity();
+    fn_matrix_mode(0x1700u /* GL_MODELVIEW */);
+    fn_push_matrix();
+    fn_load_identity();
+    fn_matrix_mode(0x1702u /* GL_TEXTURE */);
+    fn_push_matrix();
+    fn_load_identity();
+
+    fn_disable(0x8620u /* GL_VERTEX_PROGRAM_ARB */);
+    fn_disable(0x8804u /* GL_FRAGMENT_PROGRAM_ARB */);
+    fn_disable(0x0B71u /* GL_DEPTH_TEST */);
+    fn_disable(0x0BE2u /* GL_BLEND */);
+    fn_disable(0x0C11u /* GL_SCISSOR_TEST */);
+    fn_disable(0x0BC0u /* GL_ALPHA_TEST */);
+    fn_disable(0x0B50u /* GL_LIGHTING */);
+    fn_disable(0x0B44u /* GL_CULL_FACE */);
+    fn_disable(0x0B60u /* GL_FOG */);
+    fn_disable(0x0B90u /* GL_STENCIL_TEST */);
+    fn_disable(0x8513u /* GL_TEXTURE_CUBE_MAP */);
+    fn_disable(0x806Fu /* GL_TEXTURE_3D */);
+    fn_disable(0x84F5u /* GL_TEXTURE_RECTANGLE_ARB */);
+    fn_enable(0x0DE1u  /* GL_TEXTURE_2D */);
+
+    // Clear full host window to pure black to form clean 4:3 pillarbox/letterbox bars.
+    g_real_glViewport(0, 0, g_host_win_w, g_host_win_h);
+    fn_clear_color(0.0f, 0.0f, 0.0f, 1.0f);
+    fn_clear(0x00004000u /* GL_COLOR_BUFFER_BIT */);
+
+    // Compute centered 4:3 arcade viewport inside host window (e.g. 1066x800 on 1280x800).
+    int vp_w = g_host_win_w;
+    int vp_h = g_host_win_h;
+    if (g_host_win_w * 3 > g_host_win_h * 4) {
+        vp_w = (g_host_win_h * 4) / 3;
+        vp_h = g_host_win_h;
+    } else {
+        vp_w = g_host_win_w;
+        vp_h = (g_host_win_w * 3) / 4;
+    }
+    int vp_x = (g_host_win_w - vp_w) / 2;
+    int vp_y = (g_host_win_h - vp_h) / 2;
+    g_real_glViewport(vp_x, vp_y, vp_w, vp_h);
+
+    fn_bind_tex(0x0DE1u, g_arcade_tex);
+    fn_tex_envi(0x2300u /* GL_TEXTURE_ENV */, 0x2200u /* GL_TEXTURE_ENV_MODE */, 0x1E01 /* GL_REPLACE */);
+    fn_color4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    fn_begin(0x0007u /* GL_QUADS */);
+    fn_texcoord2f(0.0f, 0.0f); fn_vertex2f(-1.0f, -1.0f);
+    fn_texcoord2f(1.0f, 0.0f); fn_vertex2f( 1.0f, -1.0f);
+    fn_texcoord2f(1.0f, 1.0f); fn_vertex2f( 1.0f,  1.0f);
+    fn_texcoord2f(0.0f, 1.0f); fn_vertex2f(-1.0f,  1.0f);
+    fn_end();
+
+    fn_bind_tex(0x0DE1u, (uint32_t)prev_tex);
+    fn_matrix_mode(0x1702u);
+    fn_pop_matrix();
+    fn_matrix_mode(0x1700u);
+    fn_pop_matrix();
+    fn_matrix_mode(0x1701u);
+    fn_pop_matrix();
+    fn_matrix_mode((uint32_t)prev_mm);
+    fn_pop_attrib();
+
+    g_in_present = 0;
+}
+
 LIND_API void glViewport(int x, int y, int w, int h) {
-    static void (*real_fn)(int, int, int, int) = NULL;
     static int s_vp_logs = 0;
     static int s_last_w = -1, s_last_h = -1;
-    if (!real_fn) {
-        real_fn = (void (*)(int, int, int, int))dlsym(RTLD_NEXT, "glViewport");
+    if (!g_real_glViewport) {
+        g_real_glViewport = (GlViewportFn)dlsym(RTLD_NEXT, "glViewport");
+    }
+    // Prevent FreeGLUT ConfigureNotify (1280x800) or stale pushed viewports from
+    // exceeding our 640x480 4:3 virtual arcade FBO and zooming 2D HUD layers.
+    if (!g_in_present && g_on_main_drawable && g_arcade_fbo != 0 &&
+        g_current_fbo == g_arcade_fbo) {
+        if (w > ARCADE_FB_W || h > ARCADE_FB_H) {
+            x = 0;
+            y = 0;
+            w = ARCADE_FB_W;
+            h = ARCADE_FB_H;
+        }
     }
     if ((w != s_last_w || h != s_last_h) && s_vp_logs < 12) {
         s_last_w = w;
@@ -85,6 +448,25 @@ LIND_API void glViewport(int x, int y, int w, int h) {
         char buf[128];
         snprintf(buf, sizeof(buf), "glViewport(%d, %d, %d, %d)", x, y, w, h);
         hook_log(buf);
+    }
+    if (g_real_glViewport) {
+        g_real_glViewport(x, y, w, h);
+    }
+}
+
+LIND_API void glScissor(int x, int y, int w, int h) {
+    static void (*real_fn)(int, int, int, int) = NULL;
+    if (!real_fn) {
+        real_fn = (void (*)(int, int, int, int))dlsym(RTLD_NEXT, "glScissor");
+    }
+    if (!g_in_present && g_on_main_drawable && g_arcade_fbo != 0 &&
+        g_current_fbo == g_arcade_fbo) {
+        if (w > ARCADE_FB_W || h > ARCADE_FB_H) {
+            x = 0;
+            y = 0;
+            w = ARCADE_FB_W;
+            h = ARCADE_FB_H;
+        }
     }
     if (real_fn) {
         real_fn(x, y, w, h);
@@ -96,32 +478,78 @@ LIND_API void glutInitWindowSize(int w, int h) {
     if (!real_fn) {
         real_fn = (void (*)(int, int))dlsym(RTLD_NEXT, "glutInitWindowSize");
     }
+    lock_internal_screen_640x480();
     char buf[128];
-    snprintf(buf, sizeof(buf), "glutInitWindowSize(%dx%d) keeping native size for gamescope FSR", w, h);
+    snprintf(buf, sizeof(buf),
+        "glutInitWindowSize(%dx%d -> host 1280x800 fullscreen with 4:3 640x480 FBO)", w, h);
     hook_log(buf);
     if (real_fn) {
-        real_fn(w, h);
+        real_fn(1280, 800);
     }
+}
+
+LIND_API int glutGet(unsigned int state) {
+    static int (*real_fn)(unsigned int) = NULL;
+    if (!real_fn) {
+        real_fn = (int (*)(unsigned int))dlsym(RTLD_NEXT, "glutGet");
+    }
+    // Post-process passes (task_effect_filter_disp_postprocess at 0x080db4c8,
+    // ogl_composite_texture at 0x080ea4e7, ogl_util_composite_texture_simple at
+    // 0x080eba14) query GLUT_WINDOW_WIDTH (0x66) / GLUT_WINDOW_HEIGHT (0x67) to
+    // size the fullscreen 3D scene sprite drawn onto the main framebuffer.
+    // Returning our 640x480 virtual arcade FBO dimensions prevents 2x zoom when
+    // the host fullscreen window is 1280x800.
+    if (state == 0x0066u /* GLUT_WINDOW_WIDTH */ || state == 0x00C8u /* GLUT_SCREEN_WIDTH */) {
+        return ARCADE_FB_W;
+    }
+    if (state == 0x0067u /* GLUT_WINDOW_HEIGHT */ || state == 0x00C9u /* GLUT_SCREEN_HEIGHT */) {
+        return ARCADE_FB_H;
+    }
+    return real_fn ? real_fn(state) : 0;
 }
 
 LIND_API int glutCreateWindow(const char* title) {
     static int (*real_fn)(const char*) = NULL;
+    static void (*fullscreen_fn)(void) = NULL;
+    static void (*set_cursor_fn)(int) = NULL;
     if (!real_fn) {
         real_fn = (int (*)(const char*))dlsym(RTLD_NEXT, "glutCreateWindow");
     }
-    int win = real_fn ? real_fn(title) : 0;
+    if (!fullscreen_fn) {
+        fullscreen_fn = (void (*)(void))dlsym(RTLD_NEXT, "glutFullScreen");
+    }
+    if (!set_cursor_fn) {
+        set_cursor_fn = (void (*)(int))dlsym(RTLD_NEXT, "glutSetCursor");
+    }
+    lock_internal_screen_640x480();
+    const char* clean_title = "After Burner Climax";
+    int win = real_fn ? real_fn(clean_title) : 0;
+    if (win > 0) {
+        init_virtual_arcade_fbo_if_needed();
+        if (fullscreen_fn) {
+            fullscreen_fn();
+        }
+        if (set_cursor_fn) {
+            set_cursor_fn(101 /* GLUT_CURSOR_NONE */);
+        }
+    }
     char buf[256];
-    snprintf(buf, sizeof(buf), "glutCreateWindow('%s') -> win=%d", title ? title : "", win);
+    snprintf(buf, sizeof(buf), "glutCreateWindow('%s' -> '%s') -> win=%d (4:3 fullscreen)",
+        title ? title : "", clean_title, win);
     hook_log(buf);
     return win;
 }
 
 typedef int (*AmCreditAddCoinFn)(int slot, int count);
 static volatile int g_pending_coins = 0;
+static int g_free_play_mode = 0;
+static int g_host_exit_dialog = 0;
 
 LIND_API void glutSwapBuffers(void) {
     static void (*real_fn)(void) = NULL;
     static int s_logged = 0;
+    static int s_last_mode = -999;
+    static int s_mode_logs = 0;
     if (!real_fn) {
         real_fn = (void (*)(void))dlsym(RTLD_NEXT, "glutSwapBuffers");
     }
@@ -129,11 +557,19 @@ LIND_API void glutSwapBuffers(void) {
         s_logged = 1;
         hook_log("glutSwapBuffers FIRST CALL!");
     }
-    // Keep Free Play enabled (0x0a0a0d87 = 1 in amCreditInfo) so the game can
-    // always be started cleanly even if amCreditLoadData resets the credit byte.
-    *(volatile uint8_t*)0x0a0a0d87u = 1;
-    // Insert queued credits safely directly into amCreditInfo (0x0a0a0da0)
-    // on the main thread — zero indirect call crash risk.
+    lock_internal_screen_640x480();
+    *(volatile uint8_t*)0x0a0a0d87u = g_free_play_mode ? 1 : 0;
+    *(volatile uint8_t*)0x09f3ab4bu = g_free_play_mode ? 1 : 0;
+
+    int cur_mode = *(volatile int*)0x08348340u;
+    if (cur_mode != s_last_mode && s_mode_logs < 24) {
+        s_last_mode = cur_mode;
+        ++s_mode_logs;
+        char mbuf[96];
+        snprintf(mbuf, sizeof(mbuf), "Main mode transition -> mode=%d", cur_mode);
+        hook_log(mbuf);
+    }
+
     while (g_pending_coins > 0) {
         __sync_fetch_and_sub(&g_pending_coins, 1);
         volatile uint8_t* p1_credit = (volatile uint8_t*)0x0a0a0da0u;
@@ -144,8 +580,21 @@ LIND_API void glutSwapBuffers(void) {
         snprintf(cbuf, sizeof(cbuf), "Coin inserted safely -> credits=%u", (unsigned)(*p1_credit));
         hook_log(cbuf);
     }
+
+    init_virtual_arcade_fbo_if_needed();
+    present_arcade_fbo_4x3();
+
     if (real_fn) {
         real_fn();
+    }
+
+    // Re-bind the 640x480 virtual arcade FBO for the next frame's game passes.
+    if (g_arcade_fbo != 0 && g_real_glBindFramebufferEXT) {
+        g_current_fbo = g_arcade_fbo;
+        g_real_glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, g_arcade_fbo);
+        if (g_real_glViewport) {
+            g_real_glViewport(0, 0, ARCADE_FB_W, ARCADE_FB_H);
+        }
     }
 }
 
@@ -263,10 +712,16 @@ LIND_API void glProgramStringARB(uint32_t target, uint32_t format, int len, cons
     replace_all(clean, cap, "FIXED ", "");
     replace_all(clean, cap, "LONG ", "");
 
-    // Fix NV_vertex_program3 ARL syntax -> strict ARBvp1.0 syntax (requires .x mask)
+    // Fix NV_vertex_program3 ARL & multi-component ADDRESS register syntax -> strict ARBvp1.0 (.x only)
     replace_all(clean, cap, "ARL _adr, vertex.attrib[7];", "ARL _adr.x, vertex.attrib[7].x;");
     replace_all(clean, cap, "ARL _adr, fresnel_index;", "ARL _adr.x, fresnel_index.x;");
+    replace_all(clean, cap, "ARL _adr.xy,", "ARL _adr.x,");
+    replace_all(clean, cap, "ARL _adr.xyz,", "ARL _adr.x,");
+    replace_all(clean, cap, "ARL _adr.xyzw,", "ARL _adr.x,");
     replace_all(clean, cap, "ARL _adr, ", "ARL _adr.x, ");
+    replace_all(clean, cap, "_adr.y", "_adr.x");
+    replace_all(clean, cap, "_adr.z", "_adr.x");
+    replace_all(clean, cap, "_adr.w", "_adr.x");
 
     // Normalize NV_fragment_program2 half-precision / condition-code opcodes to ARBfp1.0
     replace_all(clean, cap, "MOVH\t", "MOV\t");
@@ -378,6 +833,10 @@ LIND_API void* glXGetProcAddressARB(const unsigned char* proc_name) {
         hook_log("Hooked glProgramStringARB via glXGetProcAddressARB");
         return (void*)hook_glProgramStringARB;
     }
+    if (proc_name && strcmp((const char*)proc_name, "glBindFramebufferEXT") == 0 && res) {
+        g_real_glBindFramebufferEXT = (GlBindFramebufferEXTFn)res;
+        return (void*)glBindFramebufferEXT;
+    }
     return res;
 }
 
@@ -391,6 +850,10 @@ LIND_API void* glXGetProcAddress(const unsigned char* proc_name) {
         g_real_glProgramStringARB = (GlProgramStringARBFn)res;
         hook_log("Hooked glProgramStringARB via glXGetProcAddress");
         return (void*)hook_glProgramStringARB;
+    }
+    if (proc_name && strcmp((const char*)proc_name, "glBindFramebufferEXT") == 0 && res) {
+        g_real_glBindFramebufferEXT = (GlBindFramebufferEXTFn)res;
+        return (void*)glBindFramebufferEXT;
     }
     return res;
 }
@@ -453,6 +916,40 @@ static void __attribute__((naked)) load_textures_null_guard(void) {
     );
 }
 
+// Guard stub for load_textures_index (0x0807beea) used when streaming player
+// aircraft textures one-by-one upon confirming Aircraft Select.
+static void __attribute__((naked)) load_textures_index_null_guard(void) {
+    __asm__ volatile(
+        "test %eax, %eax\n"
+        "jz 1f\n"
+        "cmpl $1, (%eax)\n"
+        "je 2f\n"
+        "1:\n"
+        "push $0x0807be6d\n"
+        "ret\n"
+        "2:\n"
+        "push $0x0807bef3\n"
+        "ret\n"
+    );
+}
+
+// Guard stub for load_objset_texture_one (0x08065db1) so NULL texture entries
+// store GL texture id 0 instead of dereferencing eax+0xc.
+static void __attribute__((naked)) load_objset_tex_one_null_guard(void) {
+    __asm__ volatile(
+        "mov (%edx, %ecx, 4), %eax\n"
+        "test %eax, %eax\n"
+        "jz 1f\n"
+        "mov 0xc(%eax), %edx\n"
+        "jmp 2f\n"
+        "1:\n"
+        "xor %edx, %edx\n"
+        "2:\n"
+        "push $0x08065db7\n"
+        "ret\n"
+    );
+}
+
 static int patch_jmp5(uintptr_t addr, void* dst) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) page = 4096;
@@ -486,24 +983,66 @@ static int patch_fn_ret(uintptr_t addr, int ret_val) {
 }
 
 // ---------------------------------------------------------------------------
-// Clean-room Steam Deck (/dev/input/js0) -> After Burner Climax input bridge
+// Clean-room Steam Deck (/dev/input/js0) -> After Burner Climax JVS bridge
 // ---------------------------------------------------------------------------
+static volatile uint32_t g_p1_buttons  = 0;
+static volatile float    g_p1_stick_x  = 0.0f;
+static volatile float    g_p1_stick_y  = 0.0f;
+static volatile float    g_p1_throttle = 0.0f;
+
+// Hook for get_io_jvs_input(int player, tag_InputSwitch* out) at 0x08095052.
+// Called synchronously on the main game thread AFTER ctrl_io_jvs() (0x080944f8)
+// finishes zeroing 0x0958bce8, so our digital switches and 3 analog flight axes
+// are delivered cleanly every frame without race conditions or overwrites.
+static void hook_get_io_jvs_input(int player, uint32_t* out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, 0x34);
+    if (player == 0) {
+        out[0] = g_p1_buttons;
+        float* analog_out = (float*)out;
+        analog_out[5] = g_p1_stick_x;  // +0x14 -> get_switch_analog(0, 6) Flight Stick X
+        analog_out[6] = g_p1_stick_y;  // +0x18 -> get_switch_analog(0, 7) Flight Stick Y
+        analog_out[8] = g_p1_throttle; // +0x20 -> get_switch_analog(0, 8) Throttle Lever
+    }
+}
+
+static float normalize_stick_axis(int16_t raw, float deadzone) {
+    float v = (float)raw / 32767.0f;
+    if (v > 1.0f)  v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    if (v > -deadzone && v < deadzone) {
+        return 0.0f;
+    }
+    if (v > 0.0f) {
+        return (v - deadzone) / (1.0f - deadzone);
+    }
+    return (v + deadzone) / (1.0f - deadzone);
+}
+
+static float normalize_trigger_axis(int16_t raw) {
+    float v = ((float)raw + 32767.0f) / 65534.0f;
+    if (v < 0.05f) return 0.0f;
+    if (v > 1.0f)  return 1.0f;
+    return v;
+}
+
 static void* deck_js_thread(void* arg) {
     (void)arg;
     int fd = -1;
     uint32_t btn_state = 0;
     int16_t lx = 0, ly = 0;
+    int16_t l2_raw = -32767, r2_raw = -32767;
     int16_t hat_x = 0, hat_y = 0;
     int coin_prev = 0;
     int btn_logs = 0;
-
-    volatile uint32_t* p1_sw = (volatile uint32_t*)0x08347c80u;
 
     for (;;) {
         if (fd < 0) {
             fd = open("/dev/input/js0", O_RDONLY | O_NONBLOCK);
             if (fd >= 0) {
-                hook_log("Steam Deck /dev/input/js0 opened for controls");
+                hook_log("Steam Deck /dev/input/js0 opened for JVS digital + analog flight controls");
             } else {
                 usleep(500000);
                 continue;
@@ -512,13 +1051,14 @@ static void* deck_js_thread(void* arg) {
 
         struct js_event ev;
         while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            int is_init = (ev.type & JS_EVENT_INIT) != 0;
             uint8_t type = ev.type & ~JS_EVENT_INIT;
             if (type == JS_EVENT_BUTTON) {
                 if (ev.number < 32) {
                     if (ev.value) btn_state |= (1u << ev.number);
                     else          btn_state &= ~(1u << ev.number);
                 }
-                if (ev.value && btn_logs < 60) {
+                if (!is_init && ev.value && btn_logs < 60) {
                     ++btn_logs;
                     char bbuf[96];
                     snprintf(bbuf, sizeof(bbuf), "js0 btn=%u val=%d mask=0x%x",
@@ -526,16 +1066,19 @@ static void* deck_js_thread(void* arg) {
                     hook_log(bbuf);
                 }
             } else if (type == JS_EVENT_AXIS) {
-                if (ev.number == 0) lx = ev.value;
+                if (ev.number == 0)      lx = ev.value;
                 else if (ev.number == 1) ly = ev.value;
+                else if (ev.number == 2 && !is_init) l2_raw = ev.value;
+                else if (ev.number == 5 && !is_init) r2_raw = ev.value;
                 else if (ev.number == 6) hat_x = ev.value;
                 else if (ev.number == 7) hat_y = ev.value;
             }
         }
 
-        // Exit cleanly on L1 + R1 (buttons 4 + 5 on Steam Deck / Xbox layout)
-        if ((btn_state & (1u << 4)) && (btn_state & (1u << 5))) {
-            hook_log("L1+R1 exit combo pressed -> exiting cleanly");
+        // Fallback exit on L1 + R1 only when launched standalone outside Teknux Penguin.
+        // When TEKNUX_HOST_EXIT_DIALOG=1, Teknux Penguin's universal Pause/Exit dialog handles L1 + R1.
+        if (!g_host_exit_dialog && (btn_state & (1u << 4)) && (btn_state & (1u << 5))) {
+            hook_log("L1+R1 standalone exit combo pressed -> exiting cleanly");
             _exit(0);
         }
 
@@ -547,30 +1090,48 @@ static void* deck_js_thread(void* arg) {
         }
         coin_prev = coin_now;
 
-        // Build After Burner Climax raw switch mask (0x08347c80).
-        // Verified via disassembly of make_switch_data (0x08078ed0):
+        // Verified via disassembly of make_switch_data (0x08078ed0) and
+        // check_player_game_start (0x08095a36):
+        //   0x0001 = START -> sw 0x0001 (enters gameplay mode 7 & confirms Continue!)
         //   0x0020 = UP    -> sw 0x0020
         //   0x0040 = DOWN  -> sw 0x0010
         //   0x0080 = LEFT  -> sw 0x0080
         //   0x0100 = RIGHT -> sw 0x0040
-        //   0x0200 = PUSH1 -> sw 0x0100 (Start / Vulcan / Enter / Space!)
-        //   0x0400 = PUSH2 -> sw 0x0200 (Missile / X)
-        //   0x0800 = PUSH3 -> sw 0x0400 (Climax / B)
-        //   0x1000 = PUSH4 -> sw 0x0800 (View / Action / Y)
-        // Note: raw bit 0x0010 is NOT read by make_switch_data at all.
+        //   0x0200 = PUSH1 -> sw 0x0100 (Vulcan Machine Gun / Menu Confirm - A)
+        //   0x0400 = PUSH2 -> sw 0x0200 (Fire Missile - X)
+        //   0x0800 = PUSH3 -> sw 0x0400 (Climax Mode Slow-Mo - B)
+        //   0x1000 = PUSH4 -> sw 0x0800 (Auxiliary / View - Y)
         const int16_t deadzone = 12000;
         uint32_t mask = 0;
-        if (ly < -deadzone || hat_y < -deadzone)                  mask |= 0x0020u; // Up
-        if (ly >  deadzone || hat_y >  deadzone)                  mask |= 0x0040u; // Down
-        if (lx < -deadzone || hat_x < -deadzone)                  mask |= 0x0080u; // Left
-        if (lx >  deadzone || hat_x >  deadzone)                  mask |= 0x0100u; // Right
-        if ((btn_state & (1u << 7)) || (btn_state & (1u << 0)))   mask |= 0x0200u; // Start / Vulcan (Menu or A)
-        if (btn_state & (1u << 2))                                mask |= 0x0400u; // Missile (X)
-        if (btn_state & (1u << 1))                                mask |= 0x0800u; // Climax (B)
-        if (btn_state & (1u << 3))                                mask |= 0x1000u; // View / Action (Y)
+        if (btn_state & (1u << 7))                mask |= 0x0001u; // Start (Menu / Hamburger)
+        if (ly < -deadzone || hat_y < -deadzone)  mask |= 0x0020u; // Up
+        if (ly >  deadzone || hat_y >  deadzone)  mask |= 0x0040u; // Down
+        if (lx < -deadzone || hat_x < -deadzone)  mask |= 0x0080u; // Left
+        if (lx >  deadzone || hat_x >  deadzone)  mask |= 0x0100u; // Right
+        if (btn_state & (1u << 0))                mask |= 0x0200u; // Vulcan / Confirm (A)
+        if (btn_state & (1u << 2))                mask |= 0x0400u; // Missile (X)
+        if (btn_state & (1u << 1))                mask |= 0x0800u; // Climax Mode (B)
+        if (btn_state & (1u << 3))                mask |= 0x1000u; // Auxiliary / View (Y)
 
-        *p1_sw = (*p1_sw & ~0x1FF0u) | mask;
-        usleep(16000); // ~60 Hz
+        float ax = normalize_stick_axis(lx, 0.12f);
+        float ay = normalize_stick_axis(ly, 0.12f);
+        if (ax == 0.0f && hat_x != 0) {
+            ax = (hat_x < 0) ? -1.0f : 1.0f;
+        }
+        if (ay == 0.0f && hat_y != 0) {
+            ay = (hat_y < 0) ? -1.0f : 1.0f;
+        }
+
+        // R2 accelerates into Afterburner (+1.0); L2 engages Air Brake (-1.0).
+        // Negated before writing because ctrl_player_input (0x080998ba) executes fchs.
+        float throttle = normalize_trigger_axis(r2_raw) - normalize_trigger_axis(l2_raw);
+
+        g_p1_buttons  = mask;
+        g_p1_stick_x  = ax;
+        g_p1_stick_y  = ay;
+        g_p1_throttle = -throttle;
+
+        usleep(8000); // ~125 Hz low-latency polling
     }
     return NULL;
 }
@@ -585,7 +1146,13 @@ static void install_lindbergh_patches(void) {
     exe[n] = '\0';
     if (!strstr(exe, "/abc")) return;
 
+    const char* env_fp = getenv("TEKNUX_FREEPLAY");
+    g_free_play_mode = (env_fp && strcmp(env_fp, "1") == 0) ? 1 : 0;
+    const char* env_host_exit = getenv("TEKNUX_HOST_EXIT_DIALOG");
+    g_host_exit_dialog = (env_host_exit && strcmp(env_host_exit, "1") == 0) ? 1 : 0;
+
     int ok = 0;
+    int expected = 22;
     ok += patch_fn_ret(0x081e7b2au, 1); // amLibIsBasebdAvailable() -> 1
     ok += patch_fn_ret(0x081e3424u, 0); // amDongleInit()           -> 0 (OK)
     ok += patch_fn_ret(0x081e3772u, 1); // amDongleIsAvailable()    -> 1
@@ -602,13 +1169,21 @@ static void install_lindbergh_patches(void) {
     ok += patch_fn_ret(0x08064c04u, 0); // check_error_mode()       -> 0 (skip hardware err screen)
     ok += patch_fn_ret(0x08198390u, 3); // mwPlyGetStat()           -> 3 (PLAYEND, avoid NULL crash)
     ok += patch_jmp5(0x0807bd6fu, (void*)load_textures_null_guard); // guard NULL texture ptr
+    ok += patch_jmp5(0x0807beeau, (void*)load_textures_index_null_guard); // guard NULL single-tex ptr
     ok += patch_jmp5(0x0807b9fcu, (void*)set_texture2_offset_guard); // guard bad tex2 offset
     ok += patch_jmp5(0x08065c92u, (void*)load_objset_tex_null_guard); // guard NULL id copy
-    ok += patch_fn_ret(0x081df428u, 0); // criauMemSynth_Play()     -> 0 (no NULL voice memcpy)
-    ok += patch_fn_ret(0x081e0146u, 0); // criauMemSynth_SetParam() -> 0 (no NULL voice memcpy)
+    ok += patch_jmp5(0x08065db1u, (void*)load_objset_tex_one_null_guard); // guard NULL single-tex id copy
+    if (g_free_play_mode) {
+        expected = 23;
+        ok += patch_fn_ret(0x081e2d7bu, 1); // amCreditIsEnough() -> 1 (Free Play enabled in Setting)
+    }
+    ok += patch_jmp5(0x08095052u, (void*)hook_get_io_jvs_input); // JVS P1 buttons + analog flight stick
+    ok += patch_jmp5(0x08060ab8u, (void*)hook_reshape_callback); // Lock internal 640x480 + 4:3 pillarbox
 
-    char buf[128];
-    snprintf(buf, sizeof(buf), "Lindbergh patches applied: %d/20", ok);
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+        "Lindbergh patches applied: %d/%d (4:3 FBO + JVS + SEGAAPI audio | free_play=%d host_exit=%d)",
+        ok, expected, g_free_play_mode, g_host_exit_dialog);
     hook_log(buf);
 
     pthread_t tid;
@@ -625,10 +1200,12 @@ static int is_lindbergh_dev(const char* path) {
             strncmp(path, "/dev/tts/", 9) == 0);
 }
 
+// Do NOT remap /dev/input/jj0 to /dev/input/js0: abc's built-in ctrl_js
+// (0x08094232) maps Linux button 7 (Steam Deck Start/Menu) to raw 0x00010000
+// -> sw 0x8000 (Developer Reset!) and misinterprets resting L2/R2 triggers.
+// Leaving /dev/input/jj0 absent keeps ctrl_js inactive while deck_js_thread
+// drives clean arcade JVS digital + analog flight controls from /dev/input/js0.
 static const char* remap_path(const char* path) {
-    if (path && strcmp(path, "/dev/input/jj0") == 0) {
-        return "/dev/input/js0";
-    }
     return path;
 }
 

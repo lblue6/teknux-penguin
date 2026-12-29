@@ -9,8 +9,14 @@
 #include "steamos/steam_shortcut_writer.hpp"
 #include "steamos/udev_checker.hpp"
 #include "steamos/xdg_paths.hpp"
+#include "ui/pause_exit_dialog.hpp"
+#include "ui/settings_dialog.hpp"
 #include "ui/spotlight_header.hpp"
 #include "ui/theme.hpp"
+
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #include <QBrush>
 #include <QColor>
@@ -37,7 +43,7 @@ MainWindow::MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QW
     : QMainWindow(parent),
       teknoparrot_root_(teknoparrot_root),
       steam_deck_mode_(steam_deck_mode) {
-    setWindowTitle("Teknux Penguin — TeknoParrot for Linux & SteamOS");
+    setWindowTitle("Teknux Penguin");
     setAcceptDrops(true);
     resize(steam_deck_mode_ ? 1280 : 1440, steam_deck_mode_ ? 800 : 860);
 
@@ -210,6 +216,23 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     connect(spotlight_, &SpotlightHeader::play_requested, this, [this](const QString& id) {
         handle_launch(id, false);
     });
+    connect(spotlight_, &SpotlightHeader::settings_requested, this, [this]() {
+        SettingsDialog dlg(settings_, this);
+        if (dlg.exec() == QDialog::Accepted) {
+            const auto updated = dlg.result_settings();
+            const bool root_changed = (updated.teknoparrot_root != settings_.teknoparrot_root);
+            settings_ = updated;
+            settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
+            if (root_changed && !settings_.teknoparrot_root.empty()) {
+                teknoparrot_root_ = QString::fromStdString(settings_.teknoparrot_root);
+                load_library();
+            } else {
+                const QString fp_state = settings_.free_play ? "Free Play: ON" : "Credits: Numeric";
+                const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
+                status_label_->setText(QString("Settings saved  |  %1  |  %2").arg(fp_state, bios_state));
+            }
+        }
+    });
     connect(spotlight_, &SpotlightHeader::add_to_steam_requested, this, [this](const QString& id) {
         const auto* game = find_game(id);
         if (!game) {
@@ -313,7 +336,8 @@ void MainWindow::apply_filters() {
         return all_games_[a].is_installed && !all_games_[b].is_installed;
     });
 
-    const QBrush installed_brush(QColor(BrandPalette::kParrotBlue));
+    const QBrush all_white_brush(QColor(BrandPalette::kTextPrimary));
+    const QBrush electric_blue_brush(QColor(BrandPalette::kParrotBlueHover));
     const QBrush missing_brush(QColor(BrandPalette::kTextMuted));
 
     game_table_->setRowCount(static_cast<int>(filtered_indices_.size()));
@@ -328,13 +352,24 @@ void MainWindow::apply_filters() {
         auto* amd_item = new QTableWidgetItem(QString::fromStdString(core::gpu_compat_to_string(g.amd)));
 
         QFont row_font = title_item->font();
-        if (g.is_installed) {
+        if (nav_row == 0) {
+            // "All Compatible Games": every game row rendered in crisp white.
+            if (g.is_installed) {
+                row_font.setBold(true);
+            }
+            for (auto* item : {title_item, plat_item, runner_item, year_item, amd_item}) {
+                item->setForeground(all_white_brush);
+                item->setFont(row_font);
+            }
+        } else if (g.is_installed) {
+            // Category tabs: detected games highlighted in electric blue.
             row_font.setBold(true);
             for (auto* item : {title_item, plat_item, runner_item, year_item, amd_item}) {
-                item->setForeground(installed_brush);
+                item->setForeground(electric_blue_brush);
                 item->setFont(row_font);
             }
         } else {
+            // Category tabs: undetected games stay muted gray.
             for (auto* item : {title_item, plat_item, runner_item, year_item, amd_item}) {
                 item->setForeground(missing_brush);
             }
@@ -435,6 +470,7 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     req.game = *game;
     req.teknoparrot_root = teknoparrot_root_.toStdString();
     req.test_menu = test_menu;
+    req.free_play = settings_.free_play;
     req.prefer_direct_wine = true;
     req.use_gamescope = steam_deck_mode_;
     req.use_mangohud = steam_deck_mode_;
@@ -465,6 +501,13 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     process->setWorkingDirectory(QString::fromStdString(cmd.working_directory));
     process->setProcessChannelMode(QProcess::MergedChannels);
     process->setStandardOutputFile(QString::fromStdString(log_file), QIODevice::Truncate);
+#ifdef __linux__
+    // Put each launched game in its own session/process group so L1+R1 can cleanly
+    // pause (SIGSTOP), resume (SIGCONT), or stop (SIGTERM) the full process tree.
+    process->setChildProcessModifier([]() {
+        ::setsid();
+    });
+#endif
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     // Strip AppImage runtime variables so Proton (Python) and Wine load system
@@ -504,6 +547,8 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
             QString("Could not start:\n%1 %2\n\nLog: %3")
                 .arg(QString::fromStdString(cmd.program), qt_args.join(' '), qt_log_file));
     } else {
+        // Attach the universal Teknux Penguin pause & exit overlay (L1 + R1).
+        new GameSessionMonitor(process, game_title, process);
         status_label_->setText(QString("Running %1 via %2 (log: %3)")
             .arg(game_title, runner_name, qt_log_file));
     }
