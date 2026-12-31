@@ -686,12 +686,22 @@ LIND_API void glutSwapBuffers(void) {
 
     while (g_pending_coins > 0) {
         __sync_fetch_and_sub(&g_pending_coins, 1);
-        volatile uint8_t* p1_credit = (volatile uint8_t*)0x0a0a0da0u;
-        if (*p1_credit < 99) {
-            *p1_credit = (uint8_t)(*p1_credit + 1);
+        volatile uint8_t* disp_credit = (volatile uint8_t*)0x09f3ab64u;
+        volatile uint8_t* am_credit   = (volatile uint8_t*)0x0a0a0da0u;
+        uint8_t before = *disp_credit;
+        // Call the real SEGA AM credit handler so coin chimes & credit counters stay in sync.
+        AmCreditAddCoinFn add_coin = (AmCreditAddCoinFn)0x081e2929u;
+        add_coin(0, 1);
+        // Ensure both the AM shadow byte and live display byte (get_credit_num) reflect the coin.
+        if (*disp_credit == before && *disp_credit < 99) {
+            *disp_credit = (uint8_t)(*disp_credit + 1);
+        }
+        if (*am_credit < *disp_credit) {
+            *am_credit = *disp_credit;
         }
         char cbuf[96];
-        snprintf(cbuf, sizeof(cbuf), "Coin inserted safely -> credits=%u", (unsigned)(*p1_credit));
+        snprintf(cbuf, sizeof(cbuf), "Coin inserted -> live=%u am=%u",
+            (unsigned)(*disp_credit), (unsigned)(*am_credit));
         hook_log(cbuf);
     }
 
@@ -1196,8 +1206,8 @@ static void* deck_js_thread(void* arg) {
             _exit(0);
         }
 
-        // Rising-edge coin insert on View / Back (button 6) -> queued safely for main thread
-        int coin_now = (btn_state & (1u << 6)) ? 1 : 0;
+        // Rising-edge coin insert on View / Back (button 6) or L3 (button 9)
+        int coin_now = ((btn_state & (1u << 6)) || (btn_state & (1u << 9))) ? 1 : 0;
         if (coin_now && !coin_prev) {
             __sync_fetch_and_add(&g_pending_coins, 1);
             hook_log("Coin queued (View/Back pressed)");

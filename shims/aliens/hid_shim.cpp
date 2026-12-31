@@ -238,6 +238,77 @@ void update_coin_and_start(bool back_now, bool start_now, DWORD now) {
     g_start_held = start_now;
 }
 
+// Direct hook for Global VR USB gun reader `0x0042EE60(int gun_idx, uint8_t* state)`.
+// Feeds Steam Deck XInput aim + fire/grenade/flamethrower directly into P1's gun state
+// and enforces valid [0..65535] calibration so aiming never divides by zero or clips off-screen.
+int __cdecl hook_read_gun_usb(int gun_idx, uint8_t* state) {
+    if (!state) {
+        return 0;
+    }
+
+    auto get_cfg = reinterpret_cast<int(__cdecl*)(int)>(0x0043E540u);
+    const int swap_guns = get_cfg ? get_cfg(0x21) : 0;
+    const int p1_gun_idx = (swap_guns != 0) ? 1 : 0;
+
+    auto* btns_out = reinterpret_cast<uint32_t*>(state + 0x00);
+    auto* raw_x    = reinterpret_cast<uint32_t*>(state + 0x1EC);
+    auto* raw_y    = reinterpret_cast<uint32_t*>(state + 0x1F0);
+    auto* conn_out = reinterpret_cast<uint32_t*>(state + 0x310);
+
+    // Force valid [0..65535] calibration in both USB (+0x2CC) and Joystick (+0x2EC) blocks.
+    auto set_cal = [](float* cal) {
+        cal[0] = 0.0f;      // min_x
+        cal[1] = 65535.0f;  // max_x
+        cal[2] = 65535.0f;  // span_x
+        cal[3] = 1.0f;      // sign_x (+1: left=-1, right=+1)
+        cal[4] = 0.0f;      // min_y
+        cal[5] = 65535.0f;  // max_y
+        cal[6] = 65535.0f;  // span_y
+        cal[7] = -1.0f;     // sign_y (-1: top=+1, bottom=-1 in OpenGL)
+    };
+    set_cal(reinterpret_cast<float*>(state + 0x2CC));
+    set_cal(reinterpret_cast<float*>(state + 0x2EC));
+    *conn_out = 1u;
+
+    if (gun_idx != p1_gun_idx) {
+        *btns_out = 0u;
+        *raw_x    = 32768u;
+        *raw_y    = 32768u;
+        return 1;
+    }
+
+    const DWORD now = GetTickCount();
+    float dt = (g_last_tick == 0) ? 0.016f : static_cast<float>(now - g_last_tick) / 1000.0f;
+    if (dt < 0.001f) dt = 0.001f;
+    if (dt > 0.050f) dt = 0.050f;
+    g_last_tick = now;
+
+    DWORD gun_buttons = 0;
+    float dx = 0.0f, dy = 0.0f;
+    bool back_now = false, start_now = false;
+    if (read_deck_gamepad(dx, dy, gun_buttons, back_now, start_now)) {
+        update_coin_and_start(back_now, start_now, now);
+
+        constexpr float kAimSpeed = 1.15f;
+        g_gun_x += dx * kAimSpeed * dt;
+        g_gun_y += dy * kAimSpeed * dt;
+        if (g_gun_x < 0.0f) g_gun_x = 0.0f;
+        if (g_gun_x > 1.0f) g_gun_x = 1.0f;
+        if (g_gun_y < 0.0f) g_gun_y = 0.0f;
+        if (g_gun_y > 1.0f) g_gun_y = 1.0f;
+    }
+
+    uint32_t mapped = 0u;
+    if (gun_buttons & 0x01u) mapped |= 0x10u; // Trigger (R2 / A)
+    if (gun_buttons & 0x02u) mapped |= 0x20u; // Grenade (L2 / B)
+    if (gun_buttons & 0x04u) mapped |= 0x40u; // Flamethrower (X / Y)
+
+    *btns_out = mapped;
+    *raw_x    = static_cast<uint32_t>(g_gun_x * 65535.0f);
+    *raw_y    = static_cast<uint32_t>(g_gun_y * 65535.0f);
+    return 1;
+}
+
 MMRESULT WINAPI hook_joy_get_pos_ex(UINT uJoyID, LPJOYINFOEX pji) {
     if (!pji) {
         return JOYERR_PARMS;
@@ -901,6 +972,11 @@ void install_aliens_patches() {
     // that skips physical Global VR USB HID enumeration and starts the coin/key thread.
     if (patch_jmp5(0x0042F1F0u, reinterpret_cast<void*>(&hook_zio_powerup))) {
         log_line("Replaced zio_powerup (0x0042F1F0) with clean C implementation");
+    }
+    // Hook Global VR USB gun reader (0x0042EE60) to deliver Steam Deck light-gun
+    // aiming + fire/grenade/flamethrower with guaranteed valid [0..65535] calibration.
+    if (patch_jmp5(0x0042EE60u, reinterpret_cast<void*>(&hook_read_gun_usb))) {
+        log_line("Hooked USB gun reader (0x0042EE60) for Steam Deck aiming & shooting");
     }
     // Hook end-of-frame glutSwapBuffers wrapper (0x0042EC60) to render custom 4:3 bezels.
     if (patch_jmp5(0x0042EC60u, reinterpret_cast<void*>(&hook_end_frame_swap))) {
