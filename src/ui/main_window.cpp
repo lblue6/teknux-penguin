@@ -196,6 +196,9 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
                     } else if (selected.id == "abcELF2" ||
                                selected.display_name.find("After Burner Climax") != std::string::npos) {
                         cover_res = ":/assets/ui/abc_cover.png";
+                    } else if (selected.id == "AliensExtermination" ||
+                               selected.display_name.find("Aliens: Extermination") != std::string::npos) {
+                        cover_res = ":/assets/ui/aliens_extermination_cover.jpg";
                     }
                     if (!cover_res.isEmpty()) {
                         const QPixmap cover(cover_res);
@@ -294,8 +297,15 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
 void MainWindow::load_library() {
     core::LibraryScanner scanner(teknoparrot_root_.toStdString());
     all_games_ = scanner.load_compatible_games();
-    const size_t restored = core::LibraryCache::load(
-        steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+    const auto cache_path = steamos::XdgPaths::data_dir() / "library_cache.tsv";
+    size_t restored = core::LibraryCache::load(cache_path, all_games_);
+    if (restored == 0 && !settings_.last_games_dir.empty() && !all_games_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(settings_.last_games_dir, ec)) {
+            restored = scanner.scan_game_directories(all_games_, {settings_.last_games_dir});
+            core::LibraryCache::save(cache_path, all_games_);
+        }
+    }
     apply_filters();
 
     if (all_games_.empty()) {

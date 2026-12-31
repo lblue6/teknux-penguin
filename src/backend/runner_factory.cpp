@@ -148,8 +148,20 @@ public:
             return cmd;
         }
 
-        // Pin GE-Proton10-34 for Contra: Evolution (verified sharp DXVK video, audio, and XInput).
-        const std::string preferred = (request.game.id == "Contra") ? "GE-Proton10-34" : "";
+        const bool is_aliens =
+            request.game.id == "AliensExtermination" ||
+            exe_path.filename() == "aliens dehasped.exe";
+
+        // Pin verified Proton runtimes per title:
+        // - Contra: Evolution -> GE-Proton10-34 (sharp DXVK video, audio, and XInput).
+        // - Aliens: Extermination -> Proton - Experimental (avoids GE-Proton10-34 xvidmode crash).
+        std::string preferred;
+        if (request.game.id == "Contra") {
+            preferred = "GE-Proton10-34";
+        } else if (is_aliens) {
+            preferred = "Proton - Experimental";
+        }
+
         const auto runtime = WineLocator::detect_best_runtime(preferred);
         if (!runtime.found) {
             cmd.error_message = "Proton or Wine was not found on this system. Install Proton-GE or Wine on SteamOS.";
@@ -160,13 +172,19 @@ public:
             ? exe_path.parent_path()
             : std::filesystem::path(request.game.detected_root_dir);
 
-        // Install Teknux Penguin's own clean-room libacio.dll shim for Contra: Evolution.
+        // Aliens: Extermination must run with cwd = DATA/ so OpenAL32.dll, glut32.dll,
+        // and our clean-room hid.dll shim load alongside `aliens dehasped.exe`.
+        const std::filesystem::path work_dir = is_aliens ? exe_path.parent_path() : game_dir;
+
+        // Install Teknux Penguin's bundled clean-room shims into the game folder.
         if (request.game.id == "Contra") {
             install_bundled_shim_if_available("contra", game_dir, "libacio.dll");
+        } else if (is_aliens) {
+            install_bundled_shim_if_available("aliens", work_dir, "hid.dll", false);
         }
 
         cmd.program = runtime.executable_path;
-        cmd.working_directory = game_dir.string();
+        cmd.working_directory = work_dir.string();
         cmd.runner_name = "Teknux Engine (" + runtime.display_name + ")";
 
         const std::string prefix_id = (request.game.id == "Contra" && runtime.display_name == "GE-Proton10-34")
@@ -175,6 +193,22 @@ public:
         const std::string prefix = WineLocator::prefix_for_game(prefix_id);
         std::error_code ec;
         std::filesystem::create_directories(prefix, ec);
+
+        // Aliens: Extermination hardcodes C:\PC\ALIENS\{DATA,AUDIO,shaders}.
+        // Link drive_c/PC/ALIENS inside the prefix to the actual game root directory.
+        if (is_aliens) {
+            std::filesystem::path aliens_root = work_dir;
+            if (aliens_root.filename() == "DATA" || aliens_root.filename() == "data") {
+                aliens_root = aliens_root.parent_path();
+            }
+            const std::filesystem::path pc_dir = runtime.is_proton
+                ? (std::filesystem::path(prefix) / "pfx" / "drive_c" / "PC")
+                : (std::filesystem::path(prefix) / "drive_c" / "PC");
+            std::filesystem::create_directories(pc_dir, ec);
+            const std::filesystem::path link_path = pc_dir / "ALIENS";
+            std::filesystem::remove(link_path, ec);
+            std::filesystem::create_directory_symlink(aliens_root, link_path, ec);
+        }
 
         if (runtime.is_proton) {
             cmd.environment.emplace_back("STEAM_COMPAT_DATA_PATH", prefix);
@@ -189,9 +223,15 @@ public:
             cmd.environment.emplace_back("WINEPREFIX", prefix);
         }
 
-        // Load our local libacio.dll shim directly inside Wine/Proton and pass
+        // Load our clean-room DLL shim directly inside Wine/Proton and pass
         // launcher-managed Free Play + universal host exit dialog flags.
-        cmd.environment.emplace_back("WINEDLLOVERRIDES", "libacio=n,b");
+        if (is_aliens) {
+            cmd.environment.emplace_back("WINEDLLOVERRIDES", "hid=n,b");
+            // Prevent 1000 ms XWayland/Mesa Present VBlank stalls in OpenGL SwapBuffers.
+            cmd.environment.emplace_back("vblank_mode", "0");
+        } else {
+            cmd.environment.emplace_back("WINEDLLOVERRIDES", "libacio=n,b");
+        }
         cmd.environment.emplace_back("TEKNUX_FREEPLAY", request.free_play ? "1" : "0");
         cmd.environment.emplace_back("TEKNUX_HOST_EXIT_DIALOG", "1");
         cmd.arguments.push_back(request.game.detected_executable_path);

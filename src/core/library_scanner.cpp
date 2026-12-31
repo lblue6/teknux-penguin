@@ -234,72 +234,239 @@ std::vector<GameEntry> LibraryScanner::load_compatible_games(
     return games;
 }
 
+/// Returns true when a folder name belongs to tooling/assets rather than a game dump.
+bool is_ignored_folder_name(const std::string& folder_name) {
+    const std::string lower = to_lower(folder_name);
+    if (lower.empty() || lower[0] == '.') {
+        return true;
+    }
+    if (lower.rfind("teknoparrot", 0) == 0 ||
+        lower == "emumediaboard" ||
+        lower == "screenshot" ||
+        lower == "screenshots" ||
+        lower == "bios" ||
+        lower == "saves" ||
+        lower == "logs") {
+        return true;
+    }
+    return false;
+}
+
+/// Returns true for ambiguous executable names shared by many unrelated arcade profiles.
+bool is_generic_executable_name(const std::string& lower_filename) {
+    static const char* const kGenericNames[] = {
+        "game", "game.exe", "a.elf", "main", "main.exe", "start", "start.exe",
+        "app", "app.exe", "client.exe", "loader.exe", "launcher.exe",
+        "sdaemon", "run", "elf", "bin"
+    };
+    for (const char* name : kGenericNames) {
+        if (lower_filename == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Checks whether a candidate directory name matches a game's ID, title, or catalog hints.
+bool directory_name_matches_game(const std::string& dir_key, const GameEntry& game) {
+    if (dir_key.size() < 3) {
+        return false;
+    }
+    const std::string id_key = normalize_key(game.id);
+    if (id_key.size() >= 4 &&
+        (dir_key.find(id_key) != std::string::npos || id_key.find(dir_key) != std::string::npos)) {
+        return true;
+    }
+    // Strip parenthetical tags like "(Elfloader2)" from display name before matching.
+    std::string clean_title = game.display_name;
+    if (const size_t paren = clean_title.find('('); paren != std::string::npos) {
+        clean_title = clean_title.substr(0, paren);
+    }
+    const std::string name_key = normalize_key(clean_title);
+    if (name_key.size() >= 4 &&
+        (dir_key.find(name_key) != std::string::npos || name_key.find(dir_key) != std::string::npos)) {
+        return true;
+    }
+    for (const auto& variant : game.catalog_variants) {
+        for (const auto& hint : variant.directory_hints) {
+            const std::string hint_key = normalize_key(hint);
+            if (hint_key.size() >= 4 && dir_key.find(hint_key) != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Finds a matching executable inside `game_dir` or one subdirectory level below it
+/// (e.g. `DATA/aliens dehasped.exe`). Case-insensitive filename comparison on Linux.
+std::optional<std::filesystem::path> find_executable_in_dir(
+    const std::filesystem::path& game_dir,
+    const std::string& candidate_rel) {
+    if (candidate_rel.empty()) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    const std::filesystem::path direct = game_dir / candidate_rel;
+    if (std::filesystem::is_regular_file(direct, ec)) {
+        return direct;
+    }
+
+    const std::string wanted = to_lower(std::filesystem::path(candidate_rel).filename().string());
+    if (wanted.empty()) {
+        return std::nullopt;
+    }
+
+    // Check files directly inside game_dir (case-insensitive) and one subdirectory deep.
+    for (const auto& entry : std::filesystem::directory_iterator(game_dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            if (to_lower(entry.path().filename().string()) == wanted) {
+                return entry.path();
+            }
+        } else if (entry.is_directory(ec)) {
+            const std::string sub_name = entry.path().filename().string();
+            if (!sub_name.empty() && sub_name[0] == '.') {
+                continue;
+            }
+            std::error_code sub_ec;
+            const std::filesystem::path sub_direct = entry.path() / candidate_rel;
+            if (std::filesystem::is_regular_file(sub_direct, sub_ec)) {
+                return sub_direct;
+            }
+            for (const auto& sub_entry : std::filesystem::directory_iterator(entry.path(), sub_ec)) {
+                if (sub_entry.is_regular_file(sub_ec) &&
+                    to_lower(sub_entry.path().filename().string()) == wanted) {
+                    return sub_entry.path();
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 size_t LibraryScanner::scan_game_directories(
     std::vector<GameEntry>& games,
     const std::vector<std::filesystem::path>& search_roots,
     const ScanProgressCallback& on_progress,
     const std::atomic<bool>* cancel_flag) const {
-    // Collect candidate game folders (one level deep inside each search root).
+    // Collect candidate game folders (one level deep inside each search root,
+    // skipping TeknoParrot tooling / BIOS / screenshot directories).
     std::vector<std::filesystem::path> candidate_dirs;
     std::error_code ec;
     for (const auto& root : search_roots) {
         if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
             continue;
         }
-        candidate_dirs.push_back(root);
+        bool has_child_game_dirs = false;
         for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-            if (entry.is_directory(ec)) {
+            if (entry.is_directory(ec) &&
+                !is_ignored_folder_name(entry.path().filename().string())) {
                 candidate_dirs.push_back(entry.path());
+                has_child_game_dirs = true;
             }
+        }
+        // Only treat `root` itself as a single game folder when it does not act
+        // as a multi-game library container.
+        if (!has_child_game_dirs && !is_ignored_folder_name(root.filename().string())) {
+            candidate_dirs.push_back(root);
         }
     }
 
-    size_t matched_count = 0;
-    const size_t total = games.size();
+    for (auto& game : games) {
+        game.is_installed = false;
+        game.detected_executable_path.clear();
+        game.detected_root_dir.clear();
+    }
 
-    for (size_t i = 0; i < total; ++i) {
+    // Assign each candidate directory to at most ONE best-matching game profile.
+    // This eliminates false positives where generic names like "game" or "a.elf"
+    // would otherwise mark dozens of uninstalled ElfLdr2 titles as installed.
+    size_t matched_count = 0;
+    const size_t total_dirs = candidate_dirs.size();
+
+    for (size_t d = 0; d < total_dirs; ++d) {
         if (cancel_flag && cancel_flag->load()) {
             break;
         }
 
-        auto& game = games[i];
-        game.is_installed = false;
-        game.detected_executable_path.clear();
-        game.detected_root_dir.clear();
+        const auto& dir = candidate_dirs[d];
+        const std::string dir_key = normalize_key(dir.filename().string());
 
-        for (const auto& dir : candidate_dirs) {
-            bool matched = false;
-            std::filesystem::path exe_path;
+        int best_score = 0;
+        size_t best_game_idx = games.size();
+        std::filesystem::path best_exe;
 
-            for (const auto& variant : game.catalog_variants) {
-                if (variant_matches_directory(dir, variant, exe_path)) {
-                    matched = true;
-                    break;
-                }
+        for (size_t i = 0; i < games.size(); ++i) {
+            const auto& game = games[i];
+            if (game.is_installed) {
+                continue;
             }
 
-            if (!matched) {
-                for (const auto& candidate : split_semicolon(game.executable_name)) {
-                    const std::filesystem::path full = dir / candidate;
-                    if (std::filesystem::is_regular_file(full, ec)) {
-                        exe_path = full;
-                        matched = true;
-                        break;
+            const bool name_matches = directory_name_matches_game(dir_key, game);
+            std::filesystem::path found_exe;
+            int score = 0;
+
+            // 1. Check structured catalog variants first.
+            for (const auto& variant : game.catalog_variants) {
+                std::filesystem::path var_exe;
+                if (variant_matches_directory(dir, variant, var_exe)) {
+                    const std::string exe_lower = to_lower(var_exe.filename().string());
+                    const bool generic = is_generic_executable_name(exe_lower);
+                    const bool has_reqs = !variant.required_files.empty();
+                    if (generic && !has_reqs && !name_matches) {
+                        continue;
+                    }
+                    int s = 50;
+                    if (has_reqs) s += 60;
+                    if (name_matches) s += 80;
+                    if (!generic) s += 30;
+                    if (s > score) {
+                        score = s;
+                        found_exe = var_exe;
                     }
                 }
             }
 
-            if (matched) {
-                game.is_installed = true;
-                game.detected_root_dir = dir.string();
-                game.detected_executable_path = exe_path.string();
-                ++matched_count;
-                break;
+            // 2. Check XML <ExecutableName> (including 1-level subdirectories like DATA/).
+            if (score == 0) {
+                for (const auto& candidate : split_semicolon(game.executable_name)) {
+                    const std::string exe_lower = to_lower(
+                        std::filesystem::path(candidate).filename().string());
+                    const bool generic = is_generic_executable_name(exe_lower);
+                    // Generic names like "game" or "a.elf" REQUIRE folder-name confirmation.
+                    if (generic && !name_matches) {
+                        continue;
+                    }
+                    if (auto found = find_executable_in_dir(dir, candidate)) {
+                        int s = generic ? 30 : 50;
+                        if (name_matches) {
+                            s += 80;
+                        }
+                        if (s > score) {
+                            score = s;
+                            found_exe = *found;
+                        }
+                    }
+                }
+            }
+
+            if (score > best_score) {
+                best_score = score;
+                best_game_idx = i;
+                best_exe = found_exe;
             }
         }
 
-        if (on_progress && ((i + 1) % 25 == 0 || i + 1 == total)) {
-            on_progress(ScanProgress{i + 1, total, game.display_name});
+        if (best_score >= 50 && best_game_idx < games.size()) {
+            auto& winner = games[best_game_idx];
+            winner.is_installed = true;
+            winner.detected_root_dir = dir.string();
+            winner.detected_executable_path = best_exe.string();
+            ++matched_count;
+        }
+
+        if (on_progress) {
+            on_progress(ScanProgress{d + 1, total_dirs, dir.filename().string()});
         }
     }
 

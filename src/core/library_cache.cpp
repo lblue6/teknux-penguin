@@ -20,6 +20,10 @@ bool LibraryCache::save(
         return false;
     }
 
+    // Header version tag ensures stale v1 caches (which could contain false-positive
+    // generic executable matches) are cleanly re-scanned on upgrade.
+    out << "#teknux-cache-v2\n";
+
     // Format: id \t detected_executable_path \t detected_root_dir \n
     for (const auto& game : games) {
         if (!game.is_installed || game.detected_executable_path.empty()) {
@@ -48,6 +52,12 @@ size_t LibraryCache::load(
     std::vector<GameEntry>& games) {
     std::ifstream in(cache_file);
     if (!in.is_open()) {
+        return 0;
+    }
+
+    std::string header;
+    if (!std::getline(in, header) || header != "#teknux-cache-v2") {
+        // Legacy cache format without v2 header: ignore so a clean rescan runs.
         return 0;
     }
 

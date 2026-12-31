@@ -32,6 +32,15 @@ jobs:
             -static-libgcc -static-libstdc++ -lxinput -lgdi32 -luser32 -Wl,--kill-at
           ls -lh shims/contra/build/libacio.dll
 
+      - name: "Build clean-room hid.dll shim (Aliens: Extermination)"
+        run: |
+          mkdir -p shims/aliens/build
+          i686-w64-mingw32-g++ -shared -O2 -std=c++17 \
+            shims/aliens/hid_shim.cpp \
+            -o shims/aliens/build/hid.dll \
+            -static-libgcc -static-libstdc++ -luser32 -lgdi32 -lwinmm -Wl,--kill-at
+          ls -lh shims/aliens/build/hid.dll
+
       - name: "Build clean-room Lindbergh 32-bit shims (After Burner Climax)"
         run: |
           mkdir -p shims/lindbergh/build
@@ -62,6 +71,8 @@ jobs:
           DESTDIR=AppDir cmake --install build
           mkdir -p AppDir/usr/share/teknux-penguin/shims/contra
           cp shims/contra/build/libacio.dll AppDir/usr/share/teknux-penguin/shims/contra/libacio.dll
+          mkdir -p AppDir/usr/share/teknux-penguin/shims/aliens
+          cp shims/aliens/build/hid.dll AppDir/usr/share/teknux-penguin/shims/aliens/hid.dll
           mkdir -p AppDir/usr/share/teknux-penguin/shims/lindbergh
           cp shims/lindbergh/build/libsegaapi.so AppDir/usr/share/teknux-penguin/shims/lindbergh/libsegaapi.so
           cp shims/lindbergh/build/liblindbergh_hook.so AppDir/usr/share/teknux-penguin/shims/lindbergh/liblindbergh_hook.so

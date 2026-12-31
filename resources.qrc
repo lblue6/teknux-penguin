@@ -6,5 +6,6 @@
         <file>assets/ui/spotlight_banner.png</file>
         <file>assets/ui/contra_cover.png</file>
         <file>assets/ui/abc_cover.png</file>
+        <file>assets/ui/aliens_extermination_cover.jpg</file>
     </qresource>
 </RCC>
