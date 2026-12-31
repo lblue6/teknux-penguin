@@ -71,11 +71,14 @@ jobs:
           DESTDIR=AppDir cmake --install build
           mkdir -p AppDir/usr/share/teknux-penguin/shims/contra
           cp shims/contra/build/libacio.dll AppDir/usr/share/teknux-penguin/shims/contra/libacio.dll
+          cp assets/bezels/contra_bezel.bmp AppDir/usr/share/teknux-penguin/shims/contra/bezel.bmp
           mkdir -p AppDir/usr/share/teknux-penguin/shims/aliens
           cp shims/aliens/build/hid.dll AppDir/usr/share/teknux-penguin/shims/aliens/hid.dll
+          cp assets/bezels/aliens_bezel.bmp AppDir/usr/share/teknux-penguin/shims/aliens/bezel.bmp
           mkdir -p AppDir/usr/share/teknux-penguin/shims/lindbergh
           cp shims/lindbergh/build/libsegaapi.so AppDir/usr/share/teknux-penguin/shims/lindbergh/libsegaapi.so
           cp shims/lindbergh/build/liblindbergh_hook.so AppDir/usr/share/teknux-penguin/shims/lindbergh/liblindbergh_hook.so
+          cp assets/bezels/afterburner_bezel.bmp AppDir/usr/share/teknux-penguin/shims/lindbergh/bezel.bmp
           cp assets/icons/teknoparrot.png parrotlichii.png
           wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget -q -O linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage

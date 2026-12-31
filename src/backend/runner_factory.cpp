@@ -176,11 +176,13 @@ public:
         // and our clean-room hid.dll shim load alongside `aliens dehasped.exe`.
         const std::filesystem::path work_dir = is_aliens ? exe_path.parent_path() : game_dir;
 
-        // Install Teknux Penguin's bundled clean-room shims into the game folder.
+        // Install Teknux Penguin's bundled clean-room shims & arcade bezels into the game folder.
         if (request.game.id == "Contra") {
             install_bundled_shim_if_available("contra", game_dir, "libacio.dll");
+            install_bundled_shim_if_available("contra", game_dir, "bezel.bmp", false);
         } else if (is_aliens) {
             install_bundled_shim_if_available("aliens", work_dir, "hid.dll", false);
+            install_bundled_shim_if_available("aliens", work_dir, "bezel.bmp", false);
         }
 
         cmd.program = runtime.executable_path;
@@ -277,9 +279,10 @@ public:
         cmd.working_directory = game_dir.string();
 
         if (is_lindbergh_abc) {
-            // Ensure our clean-room 32-bit Lindbergh libraries exist in the game folder.
+            // Ensure our clean-room 32-bit Lindbergh libraries & 4:3 arcade bezel exist in the game folder.
             install_bundled_shim_if_available("lindbergh", game_dir, "libsegaapi.so", false);
             install_bundled_shim_if_available("lindbergh", game_dir, "liblindbergh_hook.so", false);
+            install_bundled_shim_if_available("lindbergh", game_dir, "bezel.bmp", false);
 
             const std::string lib32 = build_lindbergh_lib32_path(game_dir);
             cmd.runner_name = "Teknux Lindbergh (Native 32-bit)";

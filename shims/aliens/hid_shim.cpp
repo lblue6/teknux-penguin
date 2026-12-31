@@ -406,22 +406,98 @@ int WINAPI hook_glut_enter_game_mode(void) {
     return win;
 }
 
-void clear_pillarbox_borders() {
-    HMODULE ogl = GetModuleHandleA("opengl32.dll");
-    if (!ogl) {
+static uint32_t g_bezel_tex = 0;
+static bool     g_bezel_load_tried = false;
+
+void load_aliens_bezel_if_needed(HMODULE ogl) {
+    if (g_bezel_load_tried || !ogl) {
         return;
     }
-    using GlEnableFn     = void(WINAPI*)(unsigned int);
-    using GlDisableFn    = void(WINAPI*)(unsigned int);
-    using GlScissorFn    = void(WINAPI*)(int, int, int, int);
-    using GlClearColorFn = void(WINAPI*)(float, float, float, float);
-    using GlClearFn      = void(WINAPI*)(unsigned int);
-    auto pEnable     = reinterpret_cast<GlEnableFn>(GetProcAddress(ogl, "glEnable"));
-    auto pDisable    = reinterpret_cast<GlDisableFn>(GetProcAddress(ogl, "glDisable"));
-    auto pScissor    = reinterpret_cast<GlScissorFn>(GetProcAddress(ogl, "glScissor"));
-    auto pClearColor = reinterpret_cast<GlClearColorFn>(GetProcAddress(ogl, "glClearColor"));
-    auto pClear      = reinterpret_cast<GlClearFn>(GetProcAddress(ogl, "glClear"));
-    if (!pEnable || !pDisable || !pScissor || !pClearColor || !pClear) {
+    g_bezel_load_tried = true;
+
+    FILE* f = std::fopen("bezel.bmp", "rb");
+    if (!f) {
+        return;
+    }
+    uint8_t hdr[54];
+    if (std::fread(hdr, 1, 54, f) != 54 || hdr[0] != 'B' || hdr[1] != 'M') {
+        std::fclose(f);
+        return;
+    }
+    const uint32_t data_off = static_cast<uint32_t>(hdr[10]) |
+                              (static_cast<uint32_t>(hdr[11]) << 8) |
+                              (static_cast<uint32_t>(hdr[12]) << 16) |
+                              (static_cast<uint32_t>(hdr[13]) << 24);
+    const int32_t bmp_w = static_cast<int32_t>(
+        static_cast<uint32_t>(hdr[18]) | (static_cast<uint32_t>(hdr[19]) << 8) |
+        (static_cast<uint32_t>(hdr[20]) << 16) | (static_cast<uint32_t>(hdr[21]) << 24));
+    const int32_t bmp_h = static_cast<int32_t>(
+        static_cast<uint32_t>(hdr[22]) | (static_cast<uint32_t>(hdr[23]) << 8) |
+        (static_cast<uint32_t>(hdr[24]) << 16) | (static_cast<uint32_t>(hdr[25]) << 24));
+    const uint16_t bpp = static_cast<uint16_t>(hdr[28] | (hdr[29] << 8));
+    if (bpp != 24 || bmp_w <= 0 || bmp_h <= 0 || bmp_w > 2048 || bmp_h > 2048) {
+        std::fclose(f);
+        return;
+    }
+
+    const size_t row_stride = static_cast<size_t>(((bmp_w * 3) + 3) & ~3);
+    const size_t img_bytes = row_stride * static_cast<size_t>(bmp_h);
+    auto* raw = static_cast<uint8_t*>(std::malloc(img_bytes));
+    auto* rgb = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(bmp_w) * static_cast<size_t>(bmp_h) * 3u));
+    if (!raw || !rgb) {
+        std::free(raw);
+        std::free(rgb);
+        std::fclose(f);
+        return;
+    }
+    std::fseek(f, static_cast<long>(data_off), SEEK_SET);
+    if (std::fread(raw, 1, img_bytes, f) != img_bytes) {
+        std::free(raw);
+        std::free(rgb);
+        std::fclose(f);
+        return;
+    }
+    std::fclose(f);
+
+    for (int y = 0; y < bmp_h; ++y) {
+        const uint8_t* src = raw + static_cast<size_t>(y) * row_stride;
+        uint8_t* dst = rgb + static_cast<size_t>(y) * static_cast<size_t>(bmp_w) * 3u;
+        for (int x = 0; x < bmp_w; ++x) {
+            dst[x * 3 + 0] = src[x * 3 + 2];
+            dst[x * 3 + 1] = src[x * 3 + 1];
+            dst[x * 3 + 2] = src[x * 3 + 0];
+        }
+    }
+    std::free(raw);
+
+    using GlGenTexturesFn   = void(WINAPI*)(int, uint32_t*);
+    using GlBindTextureFn   = void(WINAPI*)(uint32_t, uint32_t);
+    using GlTexParameteriFn = void(WINAPI*)(uint32_t, uint32_t, int);
+    using GlPixelStoreiFn   = void(WINAPI*)(uint32_t, int);
+    using GlTexImage2DFn    = void(WINAPI*)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*);
+    auto pGenTex    = reinterpret_cast<GlGenTexturesFn>(GetProcAddress(ogl, "glGenTextures"));
+    auto pBindTex   = reinterpret_cast<GlBindTextureFn>(GetProcAddress(ogl, "glBindTexture"));
+    auto pTexParam  = reinterpret_cast<GlTexParameteriFn>(GetProcAddress(ogl, "glTexParameteri"));
+    auto pPixStore  = reinterpret_cast<GlPixelStoreiFn>(GetProcAddress(ogl, "glPixelStorei"));
+    auto pTexImage  = reinterpret_cast<GlTexImage2DFn>(GetProcAddress(ogl, "glTexImage2D"));
+    if (pGenTex && pBindTex && pTexParam && pTexImage) {
+        pGenTex(1, &g_bezel_tex);
+        pBindTex(0x0DE1u /*GL_TEXTURE_2D*/, g_bezel_tex);
+        if (pPixStore) pPixStore(0x0CF5u /*GL_UNPACK_ALIGNMENT*/, 1);
+        pTexParam(0x0DE1u, 0x2801u /*GL_TEXTURE_MIN_FILTER*/, 0x2601 /*GL_LINEAR*/);
+        pTexParam(0x0DE1u, 0x2800u /*GL_TEXTURE_MAG_FILTER*/, 0x2601 /*GL_LINEAR*/);
+        pTexParam(0x0DE1u, 0x2802u /*GL_TEXTURE_WRAP_S*/, 0x812F /*GL_CLAMP_TO_EDGE*/);
+        pTexParam(0x0DE1u, 0x2803u /*GL_TEXTURE_WRAP_T*/, 0x812F /*GL_CLAMP_TO_EDGE*/);
+        pTexImage(0x0DE1u, 0, 0x1907 /*GL_RGB*/, bmp_w, bmp_h, 0,
+                  0x1907u /*GL_RGB*/, 0x1401u /*GL_UNSIGNED_BYTE*/, rgb);
+        log_line("Loaded custom 4:3 arcade bezel texture (bezel.bmp)");
+    }
+    std::free(rgb);
+}
+
+void draw_pillarbox_bezel() {
+    HMODULE ogl = GetModuleHandleA("opengl32.dll");
+    if (!ogl || !g_real_gl_viewport) {
         return;
     }
     const int sw = GetSystemMetrics(SM_CXSCREEN);
@@ -434,19 +510,171 @@ void clear_pillarbox_borders() {
     if (off_x <= 0) {
         return;
     }
-    pEnable(0x0C11u /*GL_SCISSOR_TEST*/);
-    pClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    // Left black pillarbox bar
-    pScissor(0, 0, off_x, disp_h);
-    pClear(0x00004000u /*GL_COLOR_BUFFER_BIT*/);
-    // Right black pillarbox bar
-    pScissor(off_x + target_w, 0, disp_w - (off_x + target_w), disp_h);
-    pClear(0x00004000u /*GL_COLOR_BUFFER_BIT*/);
+
+    load_aliens_bezel_if_needed(ogl);
+
+    using GlPushAttribFn  = void(WINAPI*)(uint32_t);
+    using GlPopAttribFn   = void(WINAPI*)(void);
+    using GlGetIntegervFn = void(WINAPI*)(uint32_t, int*);
+    using GlMatrixModeFn  = void(WINAPI*)(uint32_t);
+    using GlPushMatrixFn  = void(WINAPI*)(void);
+    using GlPopMatrixFn   = void(WINAPI*)(void);
+    using GlLoadIdentFn   = void(WINAPI*)(void);
+    using GlEnableFn      = void(WINAPI*)(uint32_t);
+    using GlDisableFn     = void(WINAPI*)(uint32_t);
+    using GlScissorFn     = void(WINAPI*)(int, int, int, int);
+    using GlClearColorFn  = void(WINAPI*)(float, float, float, float);
+    using GlClearFn       = void(WINAPI*)(uint32_t);
+    using GlBindTextureFn = void(WINAPI*)(uint32_t, uint32_t);
+    using GlTexEnviFn     = void(WINAPI*)(uint32_t, uint32_t, int);
+    using GlColor4fFn     = void(WINAPI*)(float, float, float, float);
+    using GlBeginFn       = void(WINAPI*)(uint32_t);
+    using GlEndFn         = void(WINAPI*)(void);
+    using GlTexCoord2fFn  = void(WINAPI*)(float, float);
+    using GlVertex2fFn    = void(WINAPI*)(float, float);
+    using WglGetProcFn    = void*(WINAPI*)(const char*);
+    using GlUseProgramFn  = void(WINAPI*)(uint32_t);
+    using GlActiveTexFn   = void(WINAPI*)(uint32_t);
+
+    auto pPushAttrib = reinterpret_cast<GlPushAttribFn>(GetProcAddress(ogl, "glPushAttrib"));
+    auto pPopAttrib  = reinterpret_cast<GlPopAttribFn>(GetProcAddress(ogl, "glPopAttrib"));
+    auto pGetInt     = reinterpret_cast<GlGetIntegervFn>(GetProcAddress(ogl, "glGetIntegerv"));
+    auto pMatMode    = reinterpret_cast<GlMatrixModeFn>(GetProcAddress(ogl, "glMatrixMode"));
+    auto pPushMat    = reinterpret_cast<GlPushMatrixFn>(GetProcAddress(ogl, "glPushMatrix"));
+    auto pPopMat     = reinterpret_cast<GlPopMatrixFn>(GetProcAddress(ogl, "glPopMatrix"));
+    auto pLoadId     = reinterpret_cast<GlLoadIdentFn>(GetProcAddress(ogl, "glLoadIdentity"));
+    auto pEnable     = reinterpret_cast<GlEnableFn>(GetProcAddress(ogl, "glEnable"));
+    auto pDisable    = reinterpret_cast<GlDisableFn>(GetProcAddress(ogl, "glDisable"));
+    auto pScissor    = reinterpret_cast<GlScissorFn>(GetProcAddress(ogl, "glScissor"));
+    auto pClearColor = reinterpret_cast<GlClearColorFn>(GetProcAddress(ogl, "glClearColor"));
+    auto pClear      = reinterpret_cast<GlClearFn>(GetProcAddress(ogl, "glClear"));
+    auto pBindTex    = reinterpret_cast<GlBindTextureFn>(GetProcAddress(ogl, "glBindTexture"));
+    auto pTexEnvi    = reinterpret_cast<GlTexEnviFn>(GetProcAddress(ogl, "glTexEnvi"));
+    auto pColor4f    = reinterpret_cast<GlColor4fFn>(GetProcAddress(ogl, "glColor4f"));
+    auto pBegin      = reinterpret_cast<GlBeginFn>(GetProcAddress(ogl, "glBegin"));
+    auto pEnd        = reinterpret_cast<GlEndFn>(GetProcAddress(ogl, "glEnd"));
+    auto pTexCoord   = reinterpret_cast<GlTexCoord2fFn>(GetProcAddress(ogl, "glTexCoord2f"));
+    auto pVertex     = reinterpret_cast<GlVertex2fFn>(GetProcAddress(ogl, "glVertex2f"));
+    auto pWglGetProc = reinterpret_cast<WglGetProcFn>(GetProcAddress(ogl, "wglGetProcAddress"));
+
+    if (!pPushAttrib || !pPopAttrib || !pGetInt || !pMatMode || !pPushMat || !pPopMat ||
+        !pLoadId || !pEnable || !pDisable || !pBindTex || !pBegin || !pEnd || !pTexCoord || !pVertex) {
+        return;
+    }
+
+    if (g_bezel_tex == 0) {
+        if (pScissor && pClearColor && pClear) {
+            pEnable(0x0C11u /*GL_SCISSOR_TEST*/);
+            pClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            pScissor(0, 0, off_x, disp_h);
+            pClear(0x00004000u);
+            pScissor(off_x + target_w, 0, disp_w - (off_x + target_w), disp_h);
+            pClear(0x00004000u);
+            pDisable(0x0C11u);
+        }
+        return;
+    }
+
+    static GlUseProgramFn s_use_program = nullptr;
+    static GlActiveTexFn  s_active_tex  = nullptr;
+    static bool s_ext_checked = false;
+    if (!s_ext_checked && pWglGetProc) {
+        s_ext_checked = true;
+        s_use_program = reinterpret_cast<GlUseProgramFn>(pWglGetProc("glUseProgram"));
+        s_active_tex  = reinterpret_cast<GlActiveTexFn>(pWglGetProc("glActiveTexture"));
+    }
+
+    pPushAttrib(0x000FFFFFu /*GL_ALL_ATTRIB_BITS*/);
+    int prev_vp[4] = {0, 0, disp_w, disp_h};
+    int prev_mm = 0x1700;
+    int prev_prog = 0;
+    int prev_tex = 0;
+    pGetInt(0x0BA2u /*GL_VIEWPORT*/, prev_vp);
+    pGetInt(0x0BA0u /*GL_MATRIX_MODE*/, &prev_mm);
+    if (s_use_program) {
+        pGetInt(0x8B8Du /*GL_CURRENT_PROGRAM*/, &prev_prog);
+        if (prev_prog != 0) s_use_program(0);
+    }
+    if (s_active_tex) {
+        s_active_tex(0x84C0u /*GL_TEXTURE0*/);
+    }
+    pGetInt(0x8069u /*GL_TEXTURE_BINDING_2D*/, &prev_tex);
+
+    pMatMode(0x1701u /*GL_PROJECTION*/);
+    pPushMat();
+    pLoadId();
+    pMatMode(0x1700u /*GL_MODELVIEW*/);
+    pPushMat();
+    pLoadId();
+    pMatMode(0x1702u /*GL_TEXTURE*/);
+    pPushMat();
+    pLoadId();
+
+    pDisable(0x0B71u /*GL_DEPTH_TEST*/);
+    pDisable(0x0BE2u /*GL_BLEND*/);
     pDisable(0x0C11u /*GL_SCISSOR_TEST*/);
+    pDisable(0x0BC0u /*GL_ALPHA_TEST*/);
+    pDisable(0x0B50u /*GL_LIGHTING*/);
+    pDisable(0x0B44u /*GL_CULL_FACE*/);
+    pDisable(0x0B60u /*GL_FOG*/);
+    pEnable(0x0DE1u  /*GL_TEXTURE_2D*/);
+
+    pBindTex(0x0DE1u, g_bezel_tex);
+    if (pTexEnvi) pTexEnvi(0x2300u /*GL_TEXTURE_ENV*/, 0x2200u /*GL_TEXTURE_ENV_MODE*/, 0x1E01 /*GL_REPLACE*/);
+    if (pColor4f) pColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    // Left bezel strip (u = 0.0 .. 0.5)
+    g_real_gl_viewport(0, 0, off_x, disp_h);
+    pBegin(0x0007u /*GL_QUADS*/);
+    pTexCoord(0.0f, 0.0f); pVertex(-1.0f, -1.0f);
+    pTexCoord(0.5f, 0.0f); pVertex( 1.0f, -1.0f);
+    pTexCoord(0.5f, 1.0f); pVertex( 1.0f,  1.0f);
+    pTexCoord(0.0f, 1.0f); pVertex(-1.0f,  1.0f);
+    pEnd();
+
+    // Right bezel strip (u = 0.5 .. 1.0)
+    const int right_w = disp_w - (off_x + target_w);
+    if (right_w > 0) {
+        g_real_gl_viewport(off_x + target_w, 0, right_w, disp_h);
+        pBegin(0x0007u /*GL_QUADS*/);
+        pTexCoord(0.5f, 0.0f); pVertex(-1.0f, -1.0f);
+        pTexCoord(1.0f, 0.0f); pVertex( 1.0f, -1.0f);
+        pTexCoord(1.0f, 1.0f); pVertex( 1.0f,  1.0f);
+        pTexCoord(0.5f, 1.0f); pVertex(-1.0f,  1.0f);
+        pEnd();
+    }
+
+    pBindTex(0x0DE1u, static_cast<uint32_t>(prev_tex));
+    if (s_use_program && prev_prog != 0) {
+        s_use_program(static_cast<uint32_t>(prev_prog));
+    }
+    pMatMode(0x1702u);
+    pPopMat();
+    pMatMode(0x1700u);
+    pPopMat();
+    pMatMode(0x1701u);
+    pPopMat();
+    pMatMode(static_cast<uint32_t>(prev_mm));
+    g_real_gl_viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    pPopAttrib();
+}
+
+void __cdecl hook_end_frame_swap(void) {
+    draw_pillarbox_bezel();
+    using GlutSwapBuffersFn = void(WINAPI*)(void);
+    static GlutSwapBuffersFn s_swap = nullptr;
+    if (!s_swap) {
+        HMODULE glut = GetModuleHandleA("glut32.dll");
+        if (glut) {
+            s_swap = reinterpret_cast<GlutSwapBuffersFn>(GetProcAddress(glut, "glutSwapBuffers"));
+        }
+    }
+    if (s_swap) {
+        s_swap();
+    }
 }
 
 void __cdecl wrapped_display_cb(void) {
-    clear_pillarbox_borders();
     if (g_game_display_cb) {
         g_game_display_cb();
     }
@@ -673,6 +901,10 @@ void install_aliens_patches() {
     // that skips physical Global VR USB HID enumeration and starts the coin/key thread.
     if (patch_jmp5(0x0042F1F0u, reinterpret_cast<void*>(&hook_zio_powerup))) {
         log_line("Replaced zio_powerup (0x0042F1F0) with clean C implementation");
+    }
+    // Hook end-of-frame glutSwapBuffers wrapper (0x0042EC60) to render custom 4:3 bezels.
+    if (patch_jmp5(0x0042EC60u, reinterpret_cast<void*>(&hook_end_frame_swap))) {
+        log_line("Hooked end-of-frame swap (0x0042EC60) for 4:3 arcade bezel rendering");
     }
 
     HANDLE hthr = CreateThread(nullptr, 0, gamepad_poll_thread, nullptr, 0, nullptr);

@@ -107,12 +107,96 @@ static GlViewportFn           g_real_glViewport           = NULL;
 static uint32_t      g_arcade_fbo        = 0;
 static uint32_t      g_arcade_tex        = 0;
 static uint32_t      g_arcade_ds_rb      = 0;
+static uint32_t      g_bezel_tex         = 0;
+static int           g_bezel_load_tried  = 0;
 static uint32_t      g_current_fbo       = 0;
 static int           g_in_present        = 0;
 static int           g_on_main_drawable  = 1;
 static unsigned long g_main_drawable     = 0;
 static int           g_host_win_w        = 1280;
 static int           g_host_win_h        = 800;
+
+static void load_bezel_texture_if_needed(void) {
+    if (g_bezel_load_tried) {
+        return;
+    }
+    g_bezel_load_tried = 1;
+
+    FILE* f = fopen("bezel.bmp", "rb");
+    if (!f) {
+        return;
+    }
+    uint8_t hdr[54];
+    if (fread(hdr, 1, 54, f) != 54 || hdr[0] != 'B' || hdr[1] != 'M') {
+        fclose(f);
+        return;
+    }
+    uint32_t data_off = (uint32_t)hdr[10] | ((uint32_t)hdr[11] << 8) |
+                        ((uint32_t)hdr[12] << 16) | ((uint32_t)hdr[13] << 24);
+    int32_t bmp_w = (int32_t)((uint32_t)hdr[18] | ((uint32_t)hdr[19] << 8) |
+                              ((uint32_t)hdr[20] << 16) | ((uint32_t)hdr[21] << 24));
+    int32_t bmp_h = (int32_t)((uint32_t)hdr[22] | ((uint32_t)hdr[23] << 8) |
+                              ((uint32_t)hdr[24] << 16) | ((uint32_t)hdr[25] << 24));
+    uint16_t bpp  = (uint16_t)(hdr[28] | (hdr[29] << 8));
+    if (bpp != 24 || bmp_w <= 0 || bmp_h <= 0 || bmp_w > 2048 || bmp_h > 2048) {
+        fclose(f);
+        return;
+    }
+
+    size_t row_stride = (size_t)(((bmp_w * 3) + 3) & ~3);
+    size_t img_bytes  = row_stride * (size_t)bmp_h;
+    uint8_t* raw = (uint8_t*)malloc(img_bytes);
+    uint8_t* rgb = (uint8_t*)malloc((size_t)bmp_w * (size_t)bmp_h * 3u);
+    if (!raw || !rgb) {
+        free(raw);
+        free(rgb);
+        fclose(f);
+        return;
+    }
+    fseek(f, (long)data_off, SEEK_SET);
+    if (fread(raw, 1, img_bytes, f) != img_bytes) {
+        free(raw);
+        free(rgb);
+        fclose(f);
+        return;
+    }
+    fclose(f);
+
+    // Convert 24-bit BGR (bottom-up BMP matches OpenGL v=0..1) to tightly packed RGB.
+    for (int y = 0; y < bmp_h; ++y) {
+        const uint8_t* src = raw + (size_t)y * row_stride;
+        uint8_t* dst = rgb + (size_t)y * (size_t)bmp_w * 3u;
+        for (int x = 0; x < bmp_w; ++x) {
+            dst[x * 3 + 0] = src[x * 3 + 2];
+            dst[x * 3 + 1] = src[x * 3 + 1];
+            dst[x * 3 + 2] = src[x * 3 + 0];
+        }
+    }
+    free(raw);
+
+    void (*fn_gen_tex)(int, uint32_t*) = (void (*)(int, uint32_t*))dlsym(RTLD_NEXT, "glGenTextures");
+    void (*fn_bind_tex)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))dlsym(RTLD_NEXT, "glBindTexture");
+    void (*fn_tex_parami)(uint32_t, uint32_t, int) = (void (*)(uint32_t, uint32_t, int))dlsym(RTLD_NEXT, "glTexParameteri");
+    void (*fn_pixel_storei)(uint32_t, int) = (void (*)(uint32_t, int))dlsym(RTLD_NEXT, "glPixelStorei");
+    void (*fn_tex_image2d)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) =
+        (void (*)(uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*))dlsym(RTLD_NEXT, "glTexImage2D");
+
+    if (fn_gen_tex && fn_bind_tex && fn_tex_parami && fn_tex_image2d) {
+        fn_gen_tex(1, &g_bezel_tex);
+        fn_bind_tex(0x0DE1u /* GL_TEXTURE_2D */, g_bezel_tex);
+        if (fn_pixel_storei) {
+            fn_pixel_storei(0x0CF5u /* GL_UNPACK_ALIGNMENT */, 1);
+        }
+        fn_tex_parami(0x0DE1u, 0x2801u /* GL_TEXTURE_MIN_FILTER */, 0x2601 /* GL_LINEAR */);
+        fn_tex_parami(0x0DE1u, 0x2800u /* GL_TEXTURE_MAG_FILTER */, 0x2601 /* GL_LINEAR */);
+        fn_tex_parami(0x0DE1u, 0x2802u /* GL_TEXTURE_WRAP_S */, 0x812F /* GL_CLAMP_TO_EDGE */);
+        fn_tex_parami(0x0DE1u, 0x2803u /* GL_TEXTURE_WRAP_T */, 0x812F /* GL_CLAMP_TO_EDGE */);
+        fn_tex_image2d(0x0DE1u, 0, 0x1907 /* GL_RGB */, bmp_w, bmp_h, 0,
+                       0x1907u /* GL_RGB */, 0x1401u /* GL_UNSIGNED_BYTE */, rgb);
+        hook_log("Loaded custom 4:3 arcade bezel texture (bezel.bmp)");
+    }
+    free(rgb);
+}
 
 static void lock_internal_screen_640x480(void) {
     // Keep -sc disabled and lock ScreenInfo to 640x480 (scale 1.0 x 1.0).
@@ -398,6 +482,36 @@ static void present_arcade_fbo_4x3(void) {
     }
     int vp_x = (g_host_win_w - vp_w) / 2;
     int vp_y = (g_host_win_h - vp_h) / 2;
+
+    // Draw custom left & right arcade bezel strips in the 4:3 pillarbox area when available.
+    load_bezel_texture_if_needed();
+    if (g_bezel_tex != 0 && vp_x > 0) {
+        fn_bind_tex(0x0DE1u, g_bezel_tex);
+        fn_tex_envi(0x2300u /* GL_TEXTURE_ENV */, 0x2200u /* GL_TEXTURE_ENV_MODE */, 0x1E01 /* GL_REPLACE */);
+        fn_color4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+        // Left bezel strip (u = 0.0 .. 0.5)
+        g_real_glViewport(0, 0, vp_x, g_host_win_h);
+        fn_begin(0x0007u /* GL_QUADS */);
+        fn_texcoord2f(0.0f, 0.0f); fn_vertex2f(-1.0f, -1.0f);
+        fn_texcoord2f(0.5f, 0.0f); fn_vertex2f( 1.0f, -1.0f);
+        fn_texcoord2f(0.5f, 1.0f); fn_vertex2f( 1.0f,  1.0f);
+        fn_texcoord2f(0.0f, 1.0f); fn_vertex2f(-1.0f,  1.0f);
+        fn_end();
+
+        // Right bezel strip (u = 0.5 .. 1.0)
+        int right_w = g_host_win_w - (vp_x + vp_w);
+        if (right_w > 0) {
+            g_real_glViewport(vp_x + vp_w, 0, right_w, g_host_win_h);
+            fn_begin(0x0007u /* GL_QUADS */);
+            fn_texcoord2f(0.5f, 0.0f); fn_vertex2f(-1.0f, -1.0f);
+            fn_texcoord2f(1.0f, 0.0f); fn_vertex2f( 1.0f, -1.0f);
+            fn_texcoord2f(1.0f, 1.0f); fn_vertex2f( 1.0f,  1.0f);
+            fn_texcoord2f(0.5f, 1.0f); fn_vertex2f(-1.0f,  1.0f);
+            fn_end();
+        }
+    }
+
     g_real_glViewport(vp_x, vp_y, vp_w, vp_h);
 
     fn_bind_tex(0x0DE1u, g_arcade_tex);
