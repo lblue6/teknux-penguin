@@ -480,9 +480,15 @@ int WINAPI hook_glut_enter_game_mode(void) {
     g_game_hwnd = hwnd;
     if (hwnd) {
         LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
-        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME |
+                   WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
         style |= WS_POPUP | WS_VISIBLE;
         SetWindowLongPtrA(hwnd, GWL_STYLE, style);
+
+        LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
+        ex_style &= ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        SetWindowLongPtrA(hwnd, GWL_EXSTYLE, ex_style);
+
         SetWindowPos(hwnd, HWND_TOP, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
