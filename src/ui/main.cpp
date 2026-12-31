@@ -79,7 +79,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName("Teknux Penguin");
     app.setOrganizationName("TeknuxPenguin");
-    app.setWindowIcon(QIcon(":/assets/icons/teknoparrot.png"));
+    app.setWindowIcon(QIcon(":/assets/icons/teknux_penguin.png"));
 
     const bool deck_mode = parrotlichii::steamos::XdgPaths::is_steam_deck_mode();
     app.setStyleSheet(parrotlichii::ui::build_application_stylesheet(deck_mode));

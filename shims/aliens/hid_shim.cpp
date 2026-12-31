@@ -206,6 +206,20 @@ DWORD WINAPI gamepad_poll_thread(LPVOID /*param*/) {
             g_pad_btns  = gun;
             g_pad_back  = (btns & XINPUT_GAMEPAD_BACK)  ? 1 : 0;
             g_pad_start = (btns & XINPUT_GAMEPAD_START) ? 1 : 0;
+
+            // Yield window z-order when L1 + R1 is pressed so Teknux Penguin's
+            // universal Pause/Exit dialog always renders cleanly on top.
+            if ((btns & XINPUT_GAMEPAD_LEFT_SHOULDER) && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
+                const char* host_exit = std::getenv("TEKNUX_HOST_EXIT_DIALOG");
+                if (host_exit && std::strcmp(host_exit, "1") == 0) {
+                    if (g_game_hwnd) {
+                        SetWindowPos(g_game_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                } else {
+                    TerminateProcess(GetCurrentProcess(), 0);
+                }
+            }
         }
         Sleep(8);
     }
@@ -264,7 +278,7 @@ int __cdecl hook_read_gun_usb(int gun_idx, uint8_t* state) {
         cal[4] = 0.0f;      // min_y
         cal[5] = 65535.0f;  // max_y
         cal[6] = 65535.0f;  // span_y
-        cal[7] = -1.0f;     // sign_y (-1: top=+1, bottom=-1 in OpenGL)
+        cal[7] = 1.0f;      // sign_y (+1: up=up, down=down on Steam Deck)
     };
     set_cal(reinterpret_cast<float*>(state + 0x2CC));
     set_cal(reinterpret_cast<float*>(state + 0x2EC));
@@ -383,8 +397,8 @@ SHORT WINAPI hook_get_async_key_state(int vKey) {
         return static_cast<SHORT>(0x8001);
     }
 
-    // P1 Start key: '1' (0x31) verified from cabinet key table at 0x0085EDF0
-    if (vKey == '1' && g_start_held) {
+    // P1 Start key: '1' (0x31, Table 0 at 0x0085EE10) and VK_NUMPAD1 (0x61, Table 1 at 0x0085EE68)
+    if ((vKey == '1' || vKey == VK_NUMPAD1) && g_start_held) {
         return static_cast<SHORT>(0x8001);
     }
 
@@ -469,7 +483,7 @@ int WINAPI hook_glut_enter_game_mode(void) {
         style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
         style |= WS_POPUP | WS_VISIBLE;
         SetWindowLongPtrA(hwnd, GWL_STYLE, style);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
     }

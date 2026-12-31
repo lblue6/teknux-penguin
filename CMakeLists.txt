@@ -78,7 +78,7 @@ if(PARROTLICHII_BUILD_GUI)
     )
 
     install(TARGETS parrotlichii parrotlichii-cli RUNTIME DESTINATION bin)
-    install(FILES assets/icons/teknoparrot.png DESTINATION share/icons/hicolor/256x256/apps RENAME parrotlichii.png)
+    install(FILES assets/icons/teknux_penguin.png DESTINATION share/icons/hicolor/256x256/apps RENAME parrotlichii.png)
     install(FILES packaging/parrotlichii.desktop DESTINATION share/applications)
 endif()
 

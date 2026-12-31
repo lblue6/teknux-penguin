@@ -303,6 +303,7 @@ void GameSessionMonitor::open_pause_dialog() {
     signal_process_group(SIGSTOP);
 
     PauseExitDialog dlg(game_title_, js_fd_);
+    dlg.show();
     dlg.raise();
     dlg.activateWindow();
     const int res = dlg.exec();
@@ -315,7 +316,7 @@ void GameSessionMonitor::open_pause_dialog() {
         signal_process_group(SIGTERM);
         if (process_) {
             process_->terminate();
-            QTimer::singleShot(1500, process_, [this]() {
+            QTimer::singleShot(800, process_, [this]() {
                 if (process_ && process_->state() != QProcess::NotRunning) {
                     signal_process_group(SIGKILL);
                     process_->kill();

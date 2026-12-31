@@ -23,7 +23,7 @@ if command -v linuxdeploy >/dev/null 2>&1; then
     linuxdeploy --appdir "${APPDIR}" \
         --executable "${APPDIR}/usr/bin/parrotlichii" \
         --desktop-file packaging/parrotlichii.desktop \
-        --icon-file assets/icons/teknoparrot.png \
+        --icon-file assets/icons/teknux_penguin.png \
         --plugin qt \
         --output appimage
 else

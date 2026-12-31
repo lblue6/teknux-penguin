@@ -311,12 +311,10 @@ public:
             cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
             // Bare filename avoids ld.so splitting on spaces inside game folder names.
             cmd.arguments.push_back("LD_PRELOAD=liblindbergh_hook.so");
-            cmd.arguments.push_back(request.free_play ? "TEKNUX_FREEPLAY=1" : "TEKNUX_FREEPLAY=0");
+            cmd.arguments.push_back("TEKNUX_FREEPLAY=1");
             cmd.arguments.push_back("TEKNUX_HOST_EXIT_DIALOG=1");
             cmd.arguments.push_back(request.game.detected_executable_path);
-            if (request.free_play) {
-                cmd.arguments.push_back("-freeplay");
-            }
+            cmd.arguments.push_back("-freeplay");
             if (request.test_menu && !request.game.test_menu_parameter.empty()) {
                 cmd.arguments.push_back(request.game.test_menu_parameter);
             }

@@ -656,7 +656,7 @@ LIND_API int glutCreateWindow(const char* title) {
 
 typedef int (*AmCreditAddCoinFn)(int slot, int count);
 static volatile int g_pending_coins = 0;
-static int g_free_play_mode = 0;
+static int g_free_play_mode = 1;
 static int g_host_exit_dialog = 0;
 
 LIND_API void glutSwapBuffers(void) {
@@ -1270,8 +1270,8 @@ static void install_lindbergh_patches(void) {
     exe[n] = '\0';
     if (!strstr(exe, "/abc")) return;
 
-    const char* env_fp = getenv("TEKNUX_FREEPLAY");
-    g_free_play_mode = (env_fp && strcmp(env_fp, "1") == 0) ? 1 : 0;
+    // Keep Free Play enabled for After Burner Climax (verified reliable on Steam Deck).
+    g_free_play_mode = 1;
     const char* env_host_exit = getenv("TEKNUX_HOST_EXIT_DIALOG");
     g_host_exit_dialog = (env_host_exit && strcmp(env_host_exit, "1") == 0) ? 1 : 0;
 
