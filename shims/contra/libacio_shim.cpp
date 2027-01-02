@@ -233,15 +233,12 @@ HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     }
     g_scene_rendered = false;
     if (pp) {
-        const int sw = GetSystemMetrics(SM_CXSCREEN);
-        const int sh = GetSystemMetrics(SM_CYSCREEN);
-        const UINT target_w = static_cast<UINT>((sw > 0) ? sw : 1280);
-        const UINT target_h = static_cast<UINT>((sh > 0) ? sh : 800);
+        // Keep AMContra's native backbuffer dimensions (1920x1080) so its hardcoded
+        // 2D/HUD coordinates never clip, while forcing borderless windowed present
+        // so DXVK scales the full frame cleanly into the 1280x800 Steam Deck window.
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
         pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
-        pp->BackBufferWidth = target_w;
-        pp->BackBufferHeight = target_h;
     }
     return g_orig_reset(dev, pp);
 }
@@ -277,8 +274,18 @@ HRESULT WINAPI hook_Present(
 
                 const int bb_w = static_cast<int>(desc.Width);
                 const int bb_h = static_cast<int>(desc.Height);
-                const int target_w = (bb_h * 4) / 3;
-                const int off_x = (bb_w > target_w) ? (bb_w - target_w) / 2 : 0;
+                const int sw = GetSystemMetrics(SM_CXSCREEN);
+                const int sh = GetSystemMetrics(SM_CYSCREEN);
+                const int disp_w = (sw > 0) ? sw : 1280;
+                const int disp_h = (sh > 0) ? sh : 800;
+                // Map exact 4:3 screen proportion (e.g. 1066x800 on 1280x800) into
+                // AMContra's native backbuffer coordinates (e.g. 1600x1080 inside 1920x1080).
+                int screen_4x3_w = (disp_h * 4) / 3;
+                if (screen_4x3_w > disp_w) screen_4x3_w = disp_w;
+                const int off_x = (disp_w > screen_4x3_w)
+                    ? (bb_w * (disp_w - screen_4x3_w)) / (2 * disp_w)
+                    : 0;
+                const int target_w = bb_w - 2 * off_x;
 
                 // Capture clean game frame ONLY when EndScene actually ran since the
                 // previous Present(), preventing double-shrinking / doubled bezels on
@@ -461,18 +468,14 @@ HRESULT WINAPI hook_Present(
 HRESULT WINAPI hook_CreateDevice(
     IDirect3D9* d3d, UINT adapter, D3DDEVTYPE dev_type, HWND focus_hwnd,
     DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_dev) {
-    // Force exact host-display borderless windowed presentation (e.g. 1280x800
-    // on Steam Deck) so both 4:3 bezels and the centered exit overlay fit 1:1.
+    // Keep AMContra's native backbuffer resolution (1920x1080) so its internal 2D
+    // sprites/HUD never get clipped, while forcing borderless windowed mode so DXVK
+    // scales the full backbuffer (4:3 center + both bezels + exit overlay) 1:1 into
+    // the 1280x800 Steam Deck window.
     if (pp) {
-        const int sw = GetSystemMetrics(SM_CXSCREEN);
-        const int sh = GetSystemMetrics(SM_CYSCREEN);
-        const UINT target_w = static_cast<UINT>((sw > 0) ? sw : 1280);
-        const UINT target_h = static_cast<UINT>((sh > 0) ? sh : 800);
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
         pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
-        pp->BackBufferWidth = target_w;
-        pp->BackBufferHeight = target_h;
     }
     const HRESULT hr = g_orig_create_device(d3d, adapter, dev_type, focus_hwnd, behavior_flags, pp, out_dev);
     if (SUCCEEDED(hr) && out_dev && *out_dev && !g_device_hooked) {
