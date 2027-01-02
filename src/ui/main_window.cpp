@@ -225,6 +225,10 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
                     } else if (selected.id == "AliensExtermination" ||
                                selected.display_name.find("Aliens: Extermination") != std::string::npos) {
                         cover_res = ":/assets/ui/aliens_extermination_cover.jpg";
+                    } else if (selected.id == "DeadHeat" ||
+                               selected.id == "DeadHeatRiders" ||
+                               selected.display_name.find("Dead Heat") != std::string::npos) {
+                        cover_res = ":/assets/ui/deadheat_cover.jpg";
                     }
                     if (!cover_res.isEmpty()) {
                         const QPixmap cover(cover_res);
@@ -724,6 +728,8 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
         (game->id == "Contra") ||
         (game->id == "AliensExtermination") ||
         (game->id == "abcELF2") ||
+        (game->id == "DeadHeat") ||
+        (game->id == "DeadHeatRiders") ||
         (game->emulator_type == "Lindbergh");
 
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,

@@ -292,7 +292,35 @@ public:
             request.game.emulator_type == "Lindbergh" ||
             exe_path.filename() == "abc";
 
+        const bool is_dead_heat =
+            request.game.id == "DeadHeat" ||
+            request.game.id == "DeadHeatRiders" ||
+            request.game.display_name.find("Dead Heat") != std::string::npos;
+
         cmd.working_directory = game_dir.string();
+
+        if (is_dead_heat) {
+            install_bundled_shim_if_available("deadheat", game_dir, "libdeadheat_hook.so", false);
+            install_bundled_shim_if_available("deadheat", game_dir, "bezel.bmp", false);
+
+            const std::string lib32 = build_lindbergh_lib32_path(game_dir);
+            cmd.runner_name = "Teknux Namco ES1 (Native 32-bit)";
+            cmd.program = "env";
+
+            disable_gamescope_wsi_layer(cmd);
+            cmd.arguments.push_back("ENABLE_GAMESCOPE_WSI=0");
+            cmd.arguments.push_back("DISABLE_GAMESCOPE_WSI=1");
+            cmd.arguments.push_back("LIBGL_DRIVERS_PATH=/usr/lib32/dri");
+            cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
+            cmd.arguments.push_back("LD_PRELOAD=libdeadheat_hook.so");
+            cmd.arguments.push_back("TEKNUX_FREEPLAY=" + std::string(request.free_play ? "1" : "0"));
+            cmd.arguments.push_back("TEKNUX_HOST_EXIT_DIALOG=0");
+            cmd.arguments.push_back(request.game.detected_executable_path);
+            if (request.test_menu && !request.game.test_menu_parameter.empty()) {
+                cmd.arguments.push_back(request.game.test_menu_parameter);
+            }
+            return cmd;
+        }
 
         if (is_lindbergh_abc) {
             // Ensure our clean-room 32-bit Lindbergh libraries & 4:3 arcade bezel exist in the game folder.

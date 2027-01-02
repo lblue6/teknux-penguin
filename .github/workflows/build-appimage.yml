@@ -55,6 +55,15 @@ jobs:
             -ldl -lpthread
           ls -lh shims/lindbergh/build/*.so
 
+      - name: "Build clean-room Namco ES1 32-bit shim (Dead Heat)"
+        run: |
+          mkdir -p shims/deadheat/build
+          gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
+            shims/deadheat/libdeadheat_hook.c \
+            -o shims/deadheat/build/libdeadheat_hook.so \
+            -ldl -lpthread
+          ls -lh shims/deadheat/build/*.so
+
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
@@ -79,6 +88,9 @@ jobs:
           cp shims/lindbergh/build/libsegaapi.so AppDir/usr/share/teknux-penguin/shims/lindbergh/libsegaapi.so
           cp shims/lindbergh/build/liblindbergh_hook.so AppDir/usr/share/teknux-penguin/shims/lindbergh/liblindbergh_hook.so
           cp assets/bezels/afterburner_bezel.bmp AppDir/usr/share/teknux-penguin/shims/lindbergh/bezel.bmp
+          mkdir -p AppDir/usr/share/teknux-penguin/shims/deadheat
+          cp shims/deadheat/build/libdeadheat_hook.so AppDir/usr/share/teknux-penguin/shims/deadheat/libdeadheat_hook.so
+          cp assets/bezels/deadheat_bezel.bmp AppDir/usr/share/teknux-penguin/shims/deadheat/bezel.bmp
           mkdir -p AppDir/usr/share/teknux-penguin/steam_art
           cp assets/steam_art/*.png AppDir/usr/share/teknux-penguin/steam_art/
           cp assets/icons/teknux_penguin.png parrotlichii.png
