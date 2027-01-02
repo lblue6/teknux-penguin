@@ -22,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../common/teknux_overlay_font.h"
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -106,6 +108,21 @@ DWORD g_coin_pulse_end_ms  = 0;
 DWORD g_freeplay_last_ms   = 0;
 bool  g_freeplay_enabled   = false;
 bool  g_start_held         = false;
+
+// In-framebuffer Teknux Penguin Pause / Exit overlay state (works in Gaming Mode).
+volatile LONG g_exit_overlay_open = 0;
+volatile LONG g_exit_selected     = 1; // 0 = EXIT GAME, 1 = CANCEL
+
+void pump_win32_messages() {
+    MSG msg{};
+    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
 
 void log_line(const char* msg) {
     OutputDebugStringA("[Teknux-Aliens] ");
@@ -207,17 +224,50 @@ DWORD WINAPI gamepad_poll_thread(LPVOID /*param*/) {
             g_pad_back  = (btns & XINPUT_GAMEPAD_BACK)  ? 1 : 0;
             g_pad_start = (btns & XINPUT_GAMEPAD_START) ? 1 : 0;
 
-            // Yield window z-order when L1 + R1 is pressed so Teknux Penguin's
-            // universal Pause/Exit dialog always renders cleanly on top.
-            if ((btns & XINPUT_GAMEPAD_LEFT_SHOULDER) && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER)) {
-                const char* host_exit = std::getenv("TEKNUX_HOST_EXIT_DIALOG");
-                if (host_exit && std::strcmp(host_exit, "1") == 0) {
-                    if (g_game_hwnd) {
-                        SetWindowPos(g_game_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
+            // In-framebuffer Teknux Penguin Pause / Exit overlay (L1 + R1).
+            static WORD s_prev_btns = 0;
+            static bool s_combo_latched = false;
+            const WORD edge = static_cast<WORD>(btns & ~s_prev_btns);
+            s_prev_btns = btns;
+
+            const bool combo_now =
+                ((btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0) &&
+                ((btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0);
+            if (combo_now && !s_combo_latched) {
+                s_combo_latched = true;
+                if (InterlockedCompareExchange(&g_exit_overlay_open, 1, 0) == 0) {
+                    InterlockedExchange(&g_exit_selected, 1); // Default to Cancel
+                    log_line("Opened in-framebuffer Teknux Pause/Exit overlay (L1+R1)");
                 } else {
-                    TerminateProcess(GetCurrentProcess(), 0);
+                    InterlockedExchange(&g_exit_overlay_open, 0);
+                }
+            } else if (!combo_now) {
+                s_combo_latched = false;
+            }
+
+            if (InterlockedCompareExchange(&g_exit_overlay_open, 1, 1) != 0) {
+                // Suppress gameplay inputs while exit overlay is visible.
+                g_pad_dx    = 0.0f;
+                g_pad_dy    = 0.0f;
+                g_pad_btns  = 0;
+                g_pad_back  = 0;
+                g_pad_start = 0;
+
+                if (st.Gamepad.sThumbLX < -18000 || (btns & XINPUT_GAMEPAD_DPAD_LEFT)) {
+                    InterlockedExchange(&g_exit_selected, 0);
+                } else if (st.Gamepad.sThumbLX > 18000 || (btns & XINPUT_GAMEPAD_DPAD_RIGHT)) {
+                    InterlockedExchange(&g_exit_selected, 1);
+                }
+
+                if (edge & XINPUT_GAMEPAD_A) {
+                    if (InterlockedCompareExchange(&g_exit_selected, 0, 0) == 0) {
+                        log_line("User confirmed Exit Game from overlay");
+                        TerminateProcess(GetCurrentProcess(), 0);
+                    } else {
+                        InterlockedExchange(&g_exit_overlay_open, 0);
+                    }
+                } else if (edge & XINPUT_GAMEPAD_B) {
+                    InterlockedExchange(&g_exit_overlay_open, 0);
                 }
             }
         }
@@ -489,9 +539,12 @@ int WINAPI hook_glut_enter_game_mode(void) {
         ex_style &= ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
         SetWindowLongPtrA(hwnd, GWL_EXSTYLE, ex_style);
 
-        SetWindowPos(hwnd, HWND_TOP, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        pump_win32_messages();
     }
     log_line("Replaced glutEnterGameMode with borderless fullscreen GLUT window");
     return win;
@@ -598,7 +651,8 @@ void draw_pillarbox_bezel() {
     int target_w = (disp_h * 4) / 3;
     if (target_w > disp_w) target_w = disp_w;
     const int off_x = (disp_w - target_w) / 2;
-    if (off_x <= 0) {
+    const bool overlay_open = (InterlockedCompareExchange(&g_exit_overlay_open, 1, 1) != 0);
+    if (off_x <= 0 && !overlay_open) {
         return;
     }
 
@@ -653,7 +707,7 @@ void draw_pillarbox_bezel() {
         return;
     }
 
-    if (g_bezel_tex == 0) {
+    if (g_bezel_tex == 0 && !overlay_open) {
         if (pScissor && pClearColor && pClear) {
             pEnable(0x0C11u /*GL_SCISSOR_TEST*/);
             pClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -710,29 +764,145 @@ void draw_pillarbox_bezel() {
     pDisable(0x0B60u /*GL_FOG*/);
     pEnable(0x0DE1u  /*GL_TEXTURE_2D*/);
 
-    pBindTex(0x0DE1u, g_bezel_tex);
-    if (pTexEnvi) pTexEnvi(0x2300u /*GL_TEXTURE_ENV*/, 0x2200u /*GL_TEXTURE_ENV_MODE*/, 0x1E01 /*GL_REPLACE*/);
-    if (pColor4f) pColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    if (g_bezel_tex != 0 && off_x > 0) {
+        pBindTex(0x0DE1u, g_bezel_tex);
+        if (pTexEnvi) pTexEnvi(0x2300u /*GL_TEXTURE_ENV*/, 0x2200u /*GL_TEXTURE_ENV_MODE*/, 0x1E01 /*GL_REPLACE*/);
+        if (pColor4f) pColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
-    // Left bezel strip (u = 0.0 .. 0.5)
-    g_real_gl_viewport(0, 0, off_x, disp_h);
-    pBegin(0x0007u /*GL_QUADS*/);
-    pTexCoord(0.0f, 0.0f); pVertex(-1.0f, -1.0f);
-    pTexCoord(0.5f, 0.0f); pVertex( 1.0f, -1.0f);
-    pTexCoord(0.5f, 1.0f); pVertex( 1.0f,  1.0f);
-    pTexCoord(0.0f, 1.0f); pVertex(-1.0f,  1.0f);
-    pEnd();
-
-    // Right bezel strip (u = 0.5 .. 1.0)
-    const int right_w = disp_w - (off_x + target_w);
-    if (right_w > 0) {
-        g_real_gl_viewport(off_x + target_w, 0, right_w, disp_h);
+        // Left bezel strip (u = 0.0 .. 0.5)
+        g_real_gl_viewport(0, 0, off_x, disp_h);
         pBegin(0x0007u /*GL_QUADS*/);
-        pTexCoord(0.5f, 0.0f); pVertex(-1.0f, -1.0f);
-        pTexCoord(1.0f, 0.0f); pVertex( 1.0f, -1.0f);
-        pTexCoord(1.0f, 1.0f); pVertex( 1.0f,  1.0f);
-        pTexCoord(0.5f, 1.0f); pVertex(-1.0f,  1.0f);
+        pTexCoord(0.0f, 0.0f); pVertex(-1.0f, -1.0f);
+        pTexCoord(0.5f, 0.0f); pVertex( 1.0f, -1.0f);
+        pTexCoord(0.5f, 1.0f); pVertex( 1.0f,  1.0f);
+        pTexCoord(0.0f, 1.0f); pVertex(-1.0f,  1.0f);
         pEnd();
+
+        // Right bezel strip (u = 0.5 .. 1.0)
+        const int right_w = disp_w - (off_x + target_w);
+        if (right_w > 0) {
+            g_real_gl_viewport(off_x + target_w, 0, right_w, disp_h);
+            pBegin(0x0007u /*GL_QUADS*/);
+            pTexCoord(0.5f, 0.0f); pVertex(-1.0f, -1.0f);
+            pTexCoord(1.0f, 0.0f); pVertex( 1.0f, -1.0f);
+            pTexCoord(1.0f, 1.0f); pVertex( 1.0f,  1.0f);
+            pTexCoord(0.5f, 1.0f); pVertex(-1.0f,  1.0f);
+            pEnd();
+        }
+    }
+
+    // Draw Teknux Penguin in-framebuffer Pause / Exit overlay when L1 + R1 is active.
+    if (overlay_open && pColor4f) {
+        using GlBlendFuncFn = void(WINAPI*)(uint32_t, uint32_t);
+        auto pBlendFunc = reinterpret_cast<GlBlendFuncFn>(GetProcAddress(ogl, "glBlendFunc"));
+
+        const float W = static_cast<float>(disp_w);
+        const float H = static_cast<float>(disp_h);
+        const float sx = W / 1280.0f;
+        const float sy = H / 800.0f;
+        const float sc = (sx < sy) ? sx : sy;
+
+        g_real_gl_viewport(0, 0, disp_w, disp_h);
+        pDisable(0x0DE1u /*GL_TEXTURE_2D*/);
+        pEnable(0x0BE2u  /*GL_BLEND*/);
+        if (pBlendFunc) {
+            pBlendFunc(0x0302u /*GL_SRC_ALPHA*/, 0x0303u /*GL_ONE_MINUS_SRC_ALPHA*/);
+        }
+
+        auto draw_rect = [&](float px, float py, float pw, float ph, float r, float g, float b, float a) {
+            const float x0 = (px / W) * 2.0f - 1.0f;
+            const float x1 = ((px + pw) / W) * 2.0f - 1.0f;
+            const float y0 = 1.0f - (py / H) * 2.0f;
+            const float y1 = 1.0f - ((py + ph) / H) * 2.0f;
+            pColor4f(r, g, b, a);
+            pBegin(0x0007u);
+            pVertex(x0, y0); pVertex(x1, y0);
+            pVertex(x1, y1); pVertex(x0, y1);
+            pEnd();
+        };
+
+        auto draw_text = [&](const char* str, float ox, float oy, float scale_px, float r, float g, float b) {
+            const size_t len = std::strlen(str);
+            const float ps = scale_px * sc;
+            pColor4f(r, g, b, 1.0f);
+            pBegin(0x0007u);
+            for (size_t i = 0; i < len; ++i) {
+                uint8_t rows[7];
+                teknux_glyph_rows(str[i], rows);
+                for (int ry = 0; ry < 7; ++ry) {
+                    for (int rx = 0; rx < 5; ++rx) {
+                        if (rows[ry] & (1u << (4 - rx))) {
+                            const float px = ox + (static_cast<float>(i) * 6.0f + static_cast<float>(rx)) * ps;
+                            const float py = oy + static_cast<float>(ry) * ps;
+                            const float x0 = (px / W) * 2.0f - 1.0f;
+                            const float x1 = ((px + ps) / W) * 2.0f - 1.0f;
+                            const float y0 = 1.0f - (py / H) * 2.0f;
+                            const float y1 = 1.0f - ((py + ps) / H) * 2.0f;
+                            pVertex(x0, y0); pVertex(x1, y0);
+                            pVertex(x1, y1); pVertex(x0, y1);
+                        }
+                    }
+                }
+            }
+            pEnd();
+        };
+
+        auto draw_text_centered = [&](const char* str, float cy, float scale_px, float r, float g, float b) {
+            const float ps = scale_px * sc;
+            const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
+            draw_text(str, (W - tw) * 0.5f, cy, scale_px, r, g, b);
+        };
+
+        auto draw_text_in_box = [&](const char* str, float bx, float by, float bw, float bh,
+                                    float scale_px, float r, float g, float b) {
+            const float ps = scale_px * sc;
+            const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
+            const float th = 7.0f * ps;
+            draw_text(str, bx + (bw - tw) * 0.5f, by + (bh - th) * 0.5f, scale_px, r, g, b);
+        };
+
+        draw_rect(0.0f, 0.0f, W, H, 0.0f, 0.0f, 0.0f, 0.60f);
+
+        const float cw = 520.0f * sc;
+        const float ch = 240.0f * sc;
+        const float cx = (W - cw) * 0.5f;
+        const float cy = (H - ch) * 0.5f;
+
+        draw_rect(cx - 2.0f * sc, cy - 2.0f * sc, cw + 4.0f * sc, ch + 4.0f * sc, 0.165f, 0.212f, 0.282f, 1.0f);
+        draw_rect(cx, cy, cw, ch, 0.082f, 0.110f, 0.149f, 0.98f);
+        draw_rect(cx, cy, cw, 5.0f * sc, 0.878f, 0.102f, 0.133f, 1.0f);
+        draw_rect(cx, cy + ch - 4.0f * sc, cw, 4.0f * sc, 0.106f, 0.631f, 0.886f, 1.0f);
+
+        draw_text_centered("TEKNUX PENGUIN", cy + 28.0f * sc, 3.2f, 0.949f, 0.965f, 0.980f);
+        draw_text_centered("EXIT ALIENS?", cy + 74.0f * sc, 2.2f, 0.647f, 0.710f, 0.788f);
+
+        const float btn_w = 210.0f * sc;
+        const float btn_h = 54.0f * sc;
+        const float gap   = 24.0f * sc;
+        const float bx0   = cx + (cw - (btn_w * 2.0f + gap)) * 0.5f;
+        const float bx1   = bx0 + btn_w + gap;
+        const float by    = cy + 122.0f * sc;
+        const LONG sel    = InterlockedCompareExchange(&g_exit_selected, 0, 0);
+
+        if (sel == 0) {
+            draw_rect(bx0 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, 0.95f, 0.97f, 1.0f, 1.0f);
+            draw_rect(bx0, by, btn_w, btn_h, 0.96f, 0.18f, 0.21f, 1.0f);
+        } else {
+            draw_rect(bx0, by, btn_w, btn_h, 0.65f, 0.10f, 0.13f, 1.0f);
+        }
+        if (sel == 1) {
+            draw_rect(bx1 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, 0.95f, 0.97f, 1.0f, 1.0f);
+            draw_rect(bx1, by, btn_w, btn_h, 0.16f, 0.72f, 0.98f, 1.0f);
+        } else {
+            draw_rect(bx1, by, btn_w, btn_h, 0.10f, 0.45f, 0.65f, 1.0f);
+        }
+
+        draw_text_in_box("EXIT GAME", bx0, by, btn_w, btn_h, 2.2f, 0.98f, 0.99f, 1.0f);
+        draw_text_in_box("CANCEL",    bx1, by, btn_w, btn_h, 2.2f, 0.98f, 0.99f, 1.0f);
+        draw_text_centered("A: CONFIRM   B: BACK", cy + 198.0f * sc, 1.7f, 0.56f, 0.63f, 0.72f);
+
+        pDisable(0x0BE2u /*GL_BLEND*/);
+        pEnable(0x0DE1u  /*GL_TEXTURE_2D*/);
     }
 
     pBindTex(0x0DE1u, static_cast<uint32_t>(prev_tex));
@@ -790,6 +960,10 @@ void WINAPI hook_glut_main_loop(void) {
     reinterpret_cast<void(__cdecl*)(int, int)>(0x0042E9C0u)(w, h);
 
     for (;;) {
+        // Pump Win32 messages every frame so Wine's winex11.drv processes
+        // WM_SHOWWINDOW / WM_ACTIVATE / ConfigureNotify cleanly in SteamOS Gaming Mode.
+        pump_win32_messages();
+
         // Accelerate modeId == 1 asset preloading (0x00411320 loads 1 texture/mesh
         // per call, which otherwise takes ~20s behind 60/90Hz VSync SwapBuffers).
         const uint32_t pre_mode = *reinterpret_cast<const volatile uint32_t*>(0x0087C960u);

@@ -4,6 +4,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d9.h>
 #include <tlhelp32.h>
 #include <xinput.h>
 
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#include "../common/teknux_overlay_font.h"
 
 namespace {
 
@@ -32,6 +35,397 @@ constexpr WORD kPadY      = 0x8000;
 
 HWND g_main_hwnd = nullptr;
 volatile LONG g_exit_dialog_open = 0;
+volatile LONG g_exit_overlay_selected = 1; // 0 = EXIT GAME, 1 = CANCEL
+
+// ---------------------------------------------------------------------------
+// Direct3D 9 Bezel & In-Framebuffer Teknux Penguin Pause/Exit Overlay
+// Renders directly inside AMContra's DXVK backbuffer so both bezel.bmp and
+// the L1+R1 Pause/Exit menu work 100% reliably in SteamOS Gaming Mode.
+// ---------------------------------------------------------------------------
+namespace d3d9_overlay {
+
+struct TexVertex {
+    float x, y, z, rhw;
+    D3DCOLOR color;
+    float u, v;
+};
+
+struct ColorVertex {
+    float x, y, z, rhw;
+    D3DCOLOR color;
+};
+
+constexpr DWORD kFvfTex   = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+constexpr DWORD kFvfColor = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+
+using Direct3DCreate9Fn = IDirect3D9*(WINAPI*)(UINT);
+using CreateDeviceFn = HRESULT(WINAPI*)(
+    IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+using ResetFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using PresentFn = HRESULT(WINAPI*)(
+    IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+
+Direct3DCreate9Fn    g_orig_d3d_create9   = nullptr;
+CreateDeviceFn       g_orig_create_device = nullptr;
+ResetFn              g_orig_reset         = nullptr;
+PresentFn            g_orig_present       = nullptr;
+IDirect3DTexture9*   g_bezel_tex          = nullptr;
+IDirect3DStateBlock9* g_state_block       = nullptr;
+bool                 g_bezel_load_tried   = false;
+bool                 g_device_hooked      = false;
+bool                 g_d3d9_hooked        = false;
+
+bool patch_vtable_slot(void* com_obj, size_t index, void* replacement, void** out_orig) {
+    if (!com_obj) {
+        return false;
+    }
+    void** vtable = *reinterpret_cast<void***>(com_obj);
+    if (!vtable || vtable[index] == replacement) {
+        return false;
+    }
+    DWORD old_prot = 0;
+    if (!VirtualProtect(&vtable[index], sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        return false;
+    }
+    if (out_orig && !*out_orig) {
+        *out_orig = vtable[index];
+    }
+    vtable[index] = replacement;
+    VirtualProtect(&vtable[index], sizeof(void*), old_prot, &old_prot);
+    return true;
+}
+
+void load_bezel_texture_if_needed(IDirect3DDevice9* dev) {
+    if (g_bezel_load_tried || !dev) {
+        return;
+    }
+    g_bezel_load_tried = true;
+
+    FILE* f = std::fopen("bezel.bmp", "rb");
+    if (!f) {
+        return;
+    }
+    uint8_t hdr[54]{};
+    if (std::fread(hdr, 1, 54, f) != 54 || hdr[0] != 'B' || hdr[1] != 'M') {
+        std::fclose(f);
+        return;
+    }
+    const uint32_t data_off = static_cast<uint32_t>(hdr[10]) | (static_cast<uint32_t>(hdr[11]) << 8) |
+                              (static_cast<uint32_t>(hdr[12]) << 16) | (static_cast<uint32_t>(hdr[13]) << 24);
+    const int32_t raw_w = static_cast<int32_t>(
+        static_cast<uint32_t>(hdr[18]) | (static_cast<uint32_t>(hdr[19]) << 8) |
+        (static_cast<uint32_t>(hdr[20]) << 16) | (static_cast<uint32_t>(hdr[21]) << 24));
+    const int32_t raw_h = static_cast<int32_t>(
+        static_cast<uint32_t>(hdr[22]) | (static_cast<uint32_t>(hdr[23]) << 8) |
+        (static_cast<uint32_t>(hdr[24]) << 16) | (static_cast<uint32_t>(hdr[25]) << 24));
+    const uint16_t bpp = static_cast<uint16_t>(hdr[28] | (hdr[29] << 8));
+    const bool top_down = (raw_h < 0);
+    const int w = raw_w;
+    const int h = top_down ? -raw_h : raw_h;
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || (bpp != 24 && bpp != 32)) {
+        std::fclose(f);
+        return;
+    }
+
+    const int bytes_per_px = bpp / 8;
+    const size_t row_stride = static_cast<size_t>((w * bytes_per_px + 3) & ~3);
+    std::vector<uint8_t> raw(row_stride * static_cast<size_t>(h));
+    std::fseek(f, static_cast<long>(data_off), SEEK_SET);
+    const size_t got = std::fread(raw.data(), 1, raw.size(), f);
+    std::fclose(f);
+    if (got != raw.size()) {
+        return;
+    }
+
+    IDirect3DTexture9* tex = nullptr;
+    if (FAILED(dev->CreateTexture(
+            static_cast<UINT>(w), static_cast<UINT>(h), 1, 0,
+            D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) {
+        return;
+    }
+
+    D3DLOCKED_RECT locked{};
+    if (SUCCEEDED(tex->LockRect(0, &locked, nullptr, 0))) {
+        for (int y = 0; y < h; ++y) {
+            const int src_y = top_down ? y : (h - 1 - y);
+            const uint8_t* src = raw.data() + static_cast<size_t>(src_y) * row_stride;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(
+                static_cast<uint8_t*>(locked.pBits) + y * locked.Pitch);
+            for (int x = 0; x < w; ++x) {
+                const uint8_t b = src[x * bytes_per_px + 0];
+                const uint8_t g = src[x * bytes_per_px + 1];
+                const uint8_t r = src[x * bytes_per_px + 2];
+                dst[x] = D3DCOLOR_ARGB(255, r, g, b);
+            }
+        }
+        tex->UnlockRect(0);
+        g_bezel_tex = tex;
+    } else {
+        tex->Release();
+    }
+}
+
+void draw_solid_rect(IDirect3DDevice9* dev, float x, float y, float w, float h, D3DCOLOR color) {
+    const ColorVertex v[4] = {
+        {x,     y,     0.0f, 1.0f, color},
+        {x + w, y,     0.0f, 1.0f, color},
+        {x,     y + h, 0.0f, 1.0f, color},
+        {x + w, y + h, 0.0f, 1.0f, color},
+    };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ColorVertex));
+}
+
+void draw_text(IDirect3DDevice9* dev, const char* str, float ox, float oy, float ps, D3DCOLOR color) {
+    const size_t len = std::strlen(str);
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t rows[7];
+        teknux_glyph_rows(str[i], rows);
+        for (int ry = 0; ry < 7; ++ry) {
+            for (int rx = 0; rx < 5; ++rx) {
+                if (rows[ry] & (1u << (4 - rx))) {
+                    const float px = ox + (static_cast<float>(i) * 6.0f + static_cast<float>(rx)) * ps;
+                    const float py = oy + static_cast<float>(ry) * ps;
+                    draw_solid_rect(dev, px, py, ps, ps, color);
+                }
+            }
+        }
+    }
+}
+
+void draw_text_centered(IDirect3DDevice9* dev, const char* str, float W, float cy, float ps, D3DCOLOR color) {
+    const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
+    draw_text(dev, str, (W - tw) * 0.5f, cy, ps, color);
+}
+
+void draw_text_in_box(
+    IDirect3DDevice9* dev, const char* str,
+    float bx, float by, float bw, float bh, float ps, D3DCOLOR color) {
+    const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
+    const float th = 7.0f * ps;
+    draw_text(dev, str, bx + (bw - tw) * 0.5f, by + (bh - th) * 0.5f, ps, color);
+}
+
+HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+    if (g_state_block) {
+        g_state_block->Release();
+        g_state_block = nullptr;
+    }
+    return g_orig_reset(dev, pp);
+}
+
+HRESULT WINAPI hook_Present(
+    IDirect3DDevice9* dev,
+    const RECT* src_rect, const RECT* dst_rect,
+    HWND dst_hwnd, const RGNDATA* dirty_rgn) {
+    if (dev) {
+        load_bezel_texture_if_needed(dev);
+        const bool overlay_open = (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0);
+
+        if (g_bezel_tex || overlay_open) {
+            IDirect3DSurface9* bb = nullptr;
+            if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+                D3DSURFACE_DESC desc{};
+                bb->GetDesc(&desc);
+                bb->Release();
+
+                const int bb_w = static_cast<int>(desc.Width);
+                const int bb_h = static_cast<int>(desc.Height);
+                const int target_w = (bb_h * 4) / 3;
+                const int off_x = (bb_w > target_w) ? (bb_w - target_w) / 2 : 0;
+
+                if ((g_bezel_tex && off_x > 0) || overlay_open) {
+                    if (!g_state_block) {
+                        dev->CreateStateBlock(D3DSBT_ALL, &g_state_block);
+                    }
+                    if (g_state_block) {
+                        g_state_block->Capture();
+                    }
+
+                    if (SUCCEEDED(dev->BeginScene())) {
+                        D3DVIEWPORT9 vp{0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
+                        dev->SetViewport(&vp);
+                        dev->SetVertexShader(nullptr);
+                        dev->SetPixelShader(nullptr);
+                        dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+                        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+
+                        // 1. Draw custom 4:3 Contra arcade bezel strips on left & right pillarbox edges.
+                        if (g_bezel_tex && off_x > 0) {
+                            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                            dev->SetFVF(kFvfTex);
+                            dev->SetTexture(0, g_bezel_tex);
+                            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+                            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+
+                            const float fw = static_cast<float>(bb_w);
+                            const float fh = static_cast<float>(bb_h);
+                            const float fx = static_cast<float>(off_x);
+                            const float rx = static_cast<float>(off_x + target_w);
+
+                            const TexVertex left_quad[4] = {
+                                {0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                                {fx,   0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.5f, 0.0f},
+                                {0.0f, fh,   0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                                {fx,   fh,   0.0f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+                            };
+                            dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, left_quad, sizeof(TexVertex));
+
+                            const TexVertex right_quad[4] = {
+                                {rx, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.5f, 0.0f},
+                                {fw, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                                {rx, fh,   0.0f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+                                {fw, fh,   0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                            };
+                            dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, right_quad, sizeof(TexVertex));
+                        }
+
+                        // 2. Draw Teknux Penguin Pause / Exit overlay when L1 + R1 is active.
+                        if (overlay_open) {
+                            dev->SetTexture(0, nullptr);
+                            dev->SetFVF(kFvfColor);
+                            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+                            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+                            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+                            dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+
+                            const float W = static_cast<float>(bb_w);
+                            const float H = static_cast<float>(bb_h);
+                            const float sx = W / 1280.0f;
+                            const float sy = H / 800.0f;
+                            const float sc = (sx < sy) ? sx : sy;
+
+                            draw_solid_rect(dev, 0.0f, 0.0f, W, H, D3DCOLOR_ARGB(155, 0, 0, 0));
+
+                            const float cw = 520.0f * sc;
+                            const float ch = 240.0f * sc;
+                            const float cx = (W - cw) * 0.5f;
+                            const float cy = (H - ch) * 0.5f;
+
+                            draw_solid_rect(dev, cx - 2.0f * sc, cy - 2.0f * sc, cw + 4.0f * sc, ch + 4.0f * sc, D3DCOLOR_ARGB(255, 42, 54, 72));
+                            draw_solid_rect(dev, cx, cy, cw, ch, D3DCOLOR_ARGB(250, 21, 28, 38));
+                            draw_solid_rect(dev, cx, cy, cw, 5.0f * sc, D3DCOLOR_ARGB(255, 224, 26, 34));
+                            draw_solid_rect(dev, cx, cy + ch - 4.0f * sc, cw, 4.0f * sc, D3DCOLOR_ARGB(255, 27, 161, 226));
+
+                            draw_text_centered(dev, "TEKNUX PENGUIN", W, cy + 28.0f * sc, 3.2f * sc, D3DCOLOR_ARGB(255, 242, 246, 250));
+                            draw_text_centered(dev, "EXIT CONTRA?",   W, cy + 74.0f * sc, 2.2f * sc, D3DCOLOR_ARGB(255, 165, 181, 201));
+
+                            const float btn_w = 210.0f * sc;
+                            const float btn_h = 54.0f * sc;
+                            const float gap   = 24.0f * sc;
+                            const float bx0   = cx + (cw - (btn_w * 2.0f + gap)) * 0.5f;
+                            const float bx1   = bx0 + btn_w + gap;
+                            const float by    = cy + 122.0f * sc;
+                            const LONG sel    = InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0);
+
+                            if (sel == 0) {
+                                draw_solid_rect(dev, bx0 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
+                                draw_solid_rect(dev, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 245, 46, 54));
+                            } else {
+                                draw_solid_rect(dev, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 165, 26, 33));
+                            }
+                            if (sel == 1) {
+                                draw_solid_rect(dev, bx1 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
+                                draw_solid_rect(dev, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 41, 184, 250));
+                            } else {
+                                draw_solid_rect(dev, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 26, 115, 166));
+                            }
+
+                            draw_text_in_box(dev, "EXIT GAME", bx0, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
+                            draw_text_in_box(dev, "CANCEL",    bx1, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
+                            draw_text_centered(dev, "A: CONFIRM   B: BACK", W, cy + 198.0f * sc, 1.7f * sc, D3DCOLOR_ARGB(255, 143, 161, 184));
+                        }
+
+                        dev->EndScene();
+                    }
+
+                    if (g_state_block) {
+                        g_state_block->Apply();
+                    }
+                }
+            }
+        }
+    }
+    return g_orig_present(dev, src_rect, dst_rect, dst_hwnd, dirty_rgn);
+}
+
+HRESULT WINAPI hook_CreateDevice(
+    IDirect3D9* d3d, UINT adapter, D3DDEVTYPE dev_type, HWND focus_hwnd,
+    DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_dev) {
+    const HRESULT hr = g_orig_create_device(d3d, adapter, dev_type, focus_hwnd, behavior_flags, pp, out_dev);
+    if (SUCCEEDED(hr) && out_dev && *out_dev && !g_device_hooked) {
+        g_device_hooked = true;
+        patch_vtable_slot(*out_dev, 16, reinterpret_cast<void*>(&hook_Reset), reinterpret_cast<void**>(&g_orig_reset));
+        patch_vtable_slot(*out_dev, 17, reinterpret_cast<void*>(&hook_Present), reinterpret_cast<void**>(&g_orig_present));
+    }
+    return hr;
+}
+
+IDirect3D9* WINAPI hook_Direct3DCreate9(UINT sdk_version) {
+    IDirect3D9* d3d = g_orig_d3d_create9 ? g_orig_d3d_create9(sdk_version) : nullptr;
+    if (d3d && !g_d3d9_hooked) {
+        g_d3d9_hooked = true;
+        patch_vtable_slot(d3d, 16, reinterpret_cast<void*>(&hook_CreateDevice), reinterpret_cast<void**>(&g_orig_create_device));
+    }
+    return d3d;
+}
+
+bool install_pe_d3d9_iat_hook(HMODULE exe) {
+    if (!exe) {
+        return false;
+    }
+    auto* base = reinterpret_cast<uint8_t*>(exe);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) {
+        return false;
+    }
+    auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name != 0; ++imp) {
+        const char* dll_name = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll_name, "d3d9.dll") != 0) {
+            continue;
+        }
+        auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(
+            base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        for (; orig_thunk->u1.AddressOfData != 0; ++orig_thunk, ++iat_thunk) {
+            if (IMAGE_SNAP_BY_ORDINAL(orig_thunk->u1.Ordinal)) {
+                continue;
+            }
+            auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_thunk->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), "Direct3DCreate9") == 0) {
+                void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+                DWORD old_prot = 0;
+                if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                    g_orig_d3d_create9 = reinterpret_cast<Direct3DCreate9Fn>(*slot);
+                    *slot = reinterpret_cast<void*>(&hook_Direct3DCreate9);
+                    VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace d3d9_overlay
 
 // Konami HBHI input layout (25-byte ac_io_hbhi_ty_input_access array,
 // verified from AMContra.exe 0x004cdf00..0x004ce156). Each byte is 1=pressed.
@@ -339,12 +733,14 @@ void install_gdi_font_hooks() {
         0x005574C4u,
         reinterpret_cast<void*>(&hook_avs_localtime),
         reinterpret_cast<void**>(&g_orig_avs_localtime));
+    const bool ok_d3d9 = d3d9_overlay::install_pe_d3d9_iat_hook(exe);
 
-    char buf[320];
+    char buf[352];
     std::snprintf(buf, sizeof(buf),
-        "IAT hooks installed: Font=%d Sel=%d CWin=%d SWP=%d Exit=%d PQM=%d LT=%d FT=%d AVSClk=%d AVSLT=%d",
+        "IAT hooks installed: Font=%d Sel=%d CWin=%d SWP=%d Exit=%d PQM=%d LT=%d FT=%d AVSClk=%d AVSLT=%d D3D9=%d",
         ok_font ? 1 : 0, ok_sel ? 1 : 0, ok_cwin ? 1 : 0, ok_swp ? 1 : 0,
-        ok_exit ? 1 : 0, ok_pqm ? 1 : 0, ok_time ? 1 : 0, ok_ft ? 1 : 0, ok_avs_clk ? 1 : 0, ok_avs_lt ? 1 : 0);
+        ok_exit ? 1 : 0, ok_pqm ? 1 : 0, ok_time ? 1 : 0, ok_ft ? 1 : 0,
+        ok_avs_clk ? 1 : 0, ok_avs_lt ? 1 : 0, ok_d3d9 ? 1 : 0);
     shim_log(buf);
 
     // Helper: round integer up to next power of 2 clamped to [8, 1024],
@@ -613,6 +1009,53 @@ void poll_inputs() {
 
     constexpr SHORT kDeadzone = 12000;
 
+    // In-framebuffer Teknux Penguin Pause / Exit overlay (L1 + R1 or ESC).
+    // Drawn directly inside AMContra's D3D9 Present() so it is always visible in
+    // SteamOS Gaming Mode (Gamescope) without fighting XWayland window focus.
+    static WORD s_prev_overlay_btns = 0;
+    static bool s_combo_latched = false;
+    const WORD btn_edge = static_cast<WORD>(btns & ~s_prev_overlay_btns);
+    s_prev_overlay_btns = btns;
+
+    const bool exit_combo =
+        ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
+    if (exit_combo && !s_combo_latched) {
+        s_combo_latched = true;
+        if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
+            InterlockedExchange(&g_exit_overlay_selected, 1); // Default to Cancel
+            shim_log("Opened in-framebuffer D3D9 Pause/Exit overlay (L1+R1 / ESC)");
+        } else {
+            InterlockedExchange(&g_exit_dialog_open, 0);
+        }
+    } else if (!exit_combo) {
+        s_combo_latched = false;
+    }
+
+    if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0) {
+        // Suppress gameplay inputs cleanly while Pause/Exit overlay is open.
+        std::memset(&g_input, 0, sizeof(g_input));
+        InterlockedExchange(&g_pad_held_bits, 0);
+        InterlockedExchange(&g_pad_trig_pending, 0);
+
+        if ((btns & kPadLeft) || lx < -18000 || read_key(VK_LEFT)) {
+            InterlockedExchange(&g_exit_overlay_selected, 0);
+        } else if ((btns & kPadRight) || lx > 18000 || read_key(VK_RIGHT)) {
+            InterlockedExchange(&g_exit_overlay_selected, 1);
+        }
+
+        if ((btn_edge & kPadA) || read_key(VK_RETURN)) {
+            if (InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0) == 0) {
+                shim_log("User confirmed Exit Game from D3D9 overlay");
+                ExitProcess(0);
+            } else {
+                InterlockedExchange(&g_exit_dialog_open, 0);
+            }
+        } else if (btn_edge & kPadB) {
+            InterlockedExchange(&g_exit_dialog_open, 0);
+        }
+        return;
+    }
+
     const bool up    = (btns & kPadUp)    || (ly >  kDeadzone) || read_key(VK_UP)    || read_key('W');
     const bool down  = (btns & kPadDown)  || (ly < -kDeadzone) || read_key(VK_DOWN)  || read_key('S');
     const bool left  = (btns & kPadLeft)  || (lx < -kDeadzone) || read_key(VK_LEFT)  || read_key('A');
@@ -658,27 +1101,6 @@ void poll_inputs() {
     const LONG rising = cur_mask & ~prev_mask;
     if (rising) {
         InterlockedOr(&g_pad_trig_pending, rising);
-    }
-
-    // Pause/Exit confirmation combo: when TEKNUX_HOST_EXIT_DIALOG=1, Teknux Penguin's
-    // universal Qt6 pause/exit overlay handles L1 + R1 for all games; otherwise fall
-    // back to this shim's built-in themed Win32 dialog.
-    static int host_exit_dialog = -1;
-    if (host_exit_dialog < 0) {
-        char env_buf[8]{};
-        const DWORD len = GetEnvironmentVariableA("TEKNUX_HOST_EXIT_DIALOG", env_buf, sizeof(env_buf));
-        host_exit_dialog = (len > 0 && env_buf[0] == '1') ? 1 : 0;
-    }
-    const bool exit_combo =
-        ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
-    if (!host_exit_dialog && exit_combo && InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
-        shim_log("Exit confirmation combo pressed (L1+R1 / ESC)");
-        HANDLE dlg_th = CreateThread(nullptr, 0, exit_confirm_thread_proc, nullptr, 0, nullptr);
-        if (dlg_th) {
-            CloseHandle(dlg_th);
-        } else {
-            InterlockedExchange(&g_exit_dialog_open, 0);
-        }
     }
 
     // Rising-edge coin insertion increments local coin stock (View/Back or key 5).

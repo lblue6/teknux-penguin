@@ -555,9 +555,19 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     const QString game_title = QString::fromStdString(game->display_name);
     const QString runner_name = QString::fromStdString(cmd.runner_name);
     const QString qt_log_file = QString::fromStdString(log_file);
+    const bool has_builtin_overlay =
+        (game->id == "Contra") ||
+        (game->id == "AliensExtermination") ||
+        (game->id == "abcELF2") ||
+        (game->emulator_type == "Lindbergh");
 
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
         [this, process, game_title, qt_log_file](int exit_code, QProcess::ExitStatus) {
+            if (steam_deck_mode_) {
+                showFullScreen();
+                raise();
+                activateWindow();
+            }
             if (exit_code != 0) {
                 status_label_->setText(QString("%1 exited (code %2) — log: %3")
                     .arg(game_title).arg(exit_code).arg(qt_log_file));
@@ -576,8 +586,16 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
             QString("Could not start:\n%1 %2\n\nLog: %3")
                 .arg(QString::fromStdString(cmd.program), qt_args.join(' '), qt_log_file));
     } else {
-        // Attach the universal Teknux Penguin pause & exit overlay (L1 + R1).
-        new GameSessionMonitor(process, game_title, process);
+        // In Steam Deck Gaming Mode (Gamescope), hide the launcher window while a game
+        // runs so Gamescope unconditionally focuses and displays the game's surface.
+        if (steam_deck_mode_) {
+            hide();
+        }
+        // Only attach the host Qt Pause/Exit monitor for titles without an in-framebuffer
+        // shim overlay (in Gaming Mode, separate Qt dialogs are hidden behind Gamescope).
+        if (!has_builtin_overlay && !steam_deck_mode_) {
+            new GameSessionMonitor(process, game_title, process);
+        }
         status_label_->setText(QString("Running %1 via %2 (log: %3)")
             .arg(game_title, runner_name, qt_log_file));
     }

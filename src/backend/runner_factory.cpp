@@ -248,7 +248,10 @@ public:
         }
         disable_gamescope_wsi_layer(cmd);
         cmd.environment.emplace_back("TEKNUX_FREEPLAY", request.free_play ? "1" : "0");
-        cmd.environment.emplace_back("TEKNUX_HOST_EXIT_DIALOG", "1");
+        // Use each shim's in-framebuffer Pause/Exit overlay (renders directly inside
+        // the game's swapchain so it is always visible in SteamOS Gaming Mode).
+        const bool has_in_game_overlay = is_aliens || (request.game.id == "Contra");
+        cmd.environment.emplace_back("TEKNUX_HOST_EXIT_DIALOG", has_in_game_overlay ? "0" : "1");
         cmd.arguments.push_back(request.game.detected_executable_path);
         if (request.test_menu && !request.game.test_menu_parameter.empty()) {
             cmd.arguments.push_back(request.game.test_menu_parameter);
@@ -331,7 +334,9 @@ public:
             // Bare filename avoids ld.so splitting on spaces inside game folder names.
             cmd.arguments.push_back("LD_PRELOAD=liblindbergh_hook.so");
             cmd.arguments.push_back("TEKNUX_FREEPLAY=1");
-            cmd.arguments.push_back("TEKNUX_HOST_EXIT_DIALOG=1");
+            // After Burner Climax renders its Pause/Exit overlay directly in OpenGL
+            // so it always appears on top inside SteamOS Gaming Mode (Gamescope).
+            cmd.arguments.push_back("TEKNUX_HOST_EXIT_DIALOG=0");
             cmd.arguments.push_back(request.game.detected_executable_path);
             cmd.arguments.push_back("-freeplay");
             if (request.test_menu && !request.game.test_menu_parameter.empty()) {

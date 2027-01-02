@@ -15,6 +15,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "../common/teknux_overlay_font.h"
+
 #define LIND_API __attribute__((visibility("default")))
 
 // Standard GLUT display mode flags (freeglut).
@@ -115,6 +117,8 @@ static int           g_on_main_drawable  = 1;
 static unsigned long g_main_drawable     = 0;
 static int           g_host_win_w        = 1280;
 static int           g_host_win_h        = 800;
+static volatile int  g_exit_overlay_open = 0;
+static volatile int  g_exit_selected     = 1; /* 0 = EXIT GAME, 1 = CANCEL */
 
 static void load_bezel_texture_if_needed(void) {
     if (g_bezel_load_tried) {
@@ -524,6 +528,149 @@ static void present_arcade_fbo_4x3(void) {
     fn_texcoord2f(1.0f, 1.0f); fn_vertex2f( 1.0f,  1.0f);
     fn_texcoord2f(0.0f, 1.0f); fn_vertex2f(-1.0f,  1.0f);
     fn_end();
+
+    // Draw Teknux Penguin in-framebuffer Pause / Exit overlay when L1 + R1 is active.
+    if (g_exit_overlay_open) {
+        typedef void (*GlBlendFuncFn)(uint32_t, uint32_t);
+        static GlBlendFuncFn fn_blend_func = NULL;
+        if (!fn_blend_func) {
+            fn_blend_func = (GlBlendFuncFn)dlsym(RTLD_NEXT, "glBlendFunc");
+        }
+
+        const float W = (float)g_host_win_w;
+        const float H = (float)g_host_win_h;
+        const float sx = W / 1280.0f;
+        const float sy = H / 800.0f;
+        const float sc = (sx < sy) ? sx : sy;
+
+        g_real_glViewport(0, 0, g_host_win_w, g_host_win_h);
+        fn_disable(0x0DE1u /* GL_TEXTURE_2D */);
+        fn_enable(0x0BE2u  /* GL_BLEND */);
+        if (fn_blend_func) {
+            fn_blend_func(0x0302u /* GL_SRC_ALPHA */, 0x0303u /* GL_ONE_MINUS_SRC_ALPHA */);
+        }
+
+        #define LIND_RECT(px, py, pw, ph, r, g, b, a) do { \
+            float x0 = ((px) / W) * 2.0f - 1.0f; \
+            float x1 = (((px) + (pw)) / W) * 2.0f - 1.0f; \
+            float y0 = 1.0f - ((py) / H) * 2.0f; \
+            float y1 = 1.0f - (((py) + (ph)) / H) * 2.0f; \
+            fn_color4f((r), (g), (b), (a)); \
+            fn_begin(0x0007u); \
+            fn_vertex2f(x0, y0); fn_vertex2f(x1, y0); \
+            fn_vertex2f(x1, y1); fn_vertex2f(x0, y1); \
+            fn_end(); \
+        } while (0)
+
+        #define LIND_TEXT_CENTER(str, cy, scale_px, r, g, b) do { \
+            const char* _s = (str); \
+            size_t _len = strlen(_s); \
+            float _ps = (scale_px) * sc; \
+            float _tw = (float)_len * 6.0f * _ps - _ps; \
+            float _bx = (W - _tw) * 0.5f; \
+            fn_color4f((r), (g), (b), 1.0f); \
+            fn_begin(0x0007u); \
+            for (size_t _i = 0; _i < _len; ++_i) { \
+                uint8_t _rows[7]; \
+                teknux_glyph_rows(_s[_i], _rows); \
+                for (int _ry = 0; _ry < 7; ++_ry) { \
+                    for (int _rx = 0; _rx < 5; ++_rx) { \
+                        if (_rows[_ry] & (1u << (4 - _rx))) { \
+                            float _px = _bx + ((float)_i * 6.0f + (float)_rx) * _ps; \
+                            float _py = (cy) + (float)_ry * _ps; \
+                            float _x0 = (_px / W) * 2.0f - 1.0f; \
+                            float _x1 = ((_px + _ps) / W) * 2.0f - 1.0f; \
+                            float _y0 = 1.0f - (_py / H) * 2.0f; \
+                            float _y1 = 1.0f - ((_py + _ps) / H) * 2.0f; \
+                            fn_vertex2f(_x0, _y0); fn_vertex2f(_x1, _y0); \
+                            fn_vertex2f(_x1, _y1); fn_vertex2f(_x0, _y1); \
+                        } \
+                    } \
+                } \
+            } \
+            fn_end(); \
+        } while (0)
+
+        #define LIND_TEXT_IN_BOX(str, bx, by, bw, bh, scale_px, r, g, b) do { \
+            const char* _s = (str); \
+            size_t _len = strlen(_s); \
+            float _ps = (scale_px) * sc; \
+            float _tw = (float)_len * 6.0f * _ps - _ps; \
+            float _th = 7.0f * _ps; \
+            float _ox = (bx) + ((bw) - _tw) * 0.5f; \
+            float _oy = (by) + ((bh) - _th) * 0.5f; \
+            fn_color4f((r), (g), (b), 1.0f); \
+            fn_begin(0x0007u); \
+            for (size_t _i = 0; _i < _len; ++_i) { \
+                uint8_t _rows[7]; \
+                teknux_glyph_rows(_s[_i], _rows); \
+                for (int _ry = 0; _ry < 7; ++_ry) { \
+                    for (int _rx = 0; _rx < 5; ++_rx) { \
+                        if (_rows[_ry] & (1u << (4 - _rx))) { \
+                            float _px = _ox + ((float)_i * 6.0f + (float)_rx) * _ps; \
+                            float _py = _oy + (float)_ry * _ps; \
+                            float _x0 = (_px / W) * 2.0f - 1.0f; \
+                            float _x1 = ((_px + _ps) / W) * 2.0f - 1.0f; \
+                            float _y0 = 1.0f - (_py / H) * 2.0f; \
+                            float _y1 = 1.0f - ((_py + _ps) / H) * 2.0f; \
+                            fn_vertex2f(_x0, _y0); fn_vertex2f(_x1, _y0); \
+                            fn_vertex2f(_x1, _y1); fn_vertex2f(_x0, _y1); \
+                        } \
+                    } \
+                } \
+            } \
+            fn_end(); \
+        } while (0)
+
+        /* Dimmed full-screen backdrop */
+        LIND_RECT(0.0f, 0.0f, W, H, 0.0f, 0.0f, 0.0f, 0.60f);
+
+        const float cw = 520.0f * sc;
+        const float ch = 240.0f * sc;
+        const float cx = (W - cw) * 0.5f;
+        const float cy = (H - ch) * 0.5f;
+
+        /* Outer border & dark surface card */
+        LIND_RECT(cx - 2.0f * sc, cy - 2.0f * sc, cw + 4.0f * sc, ch + 4.0f * sc, 0.165f, 0.212f, 0.282f, 1.0f);
+        LIND_RECT(cx, cy, cw, ch, 0.082f, 0.110f, 0.149f, 0.98f);
+        /* Top Tekno Red bar & bottom Parrot Blue bar */
+        LIND_RECT(cx, cy, cw, 5.0f * sc, 0.878f, 0.102f, 0.133f, 1.0f);
+        LIND_RECT(cx, cy + ch - 4.0f * sc, cw, 4.0f * sc, 0.106f, 0.631f, 0.886f, 1.0f);
+
+        LIND_TEXT_CENTER("TEKNUX PENGUIN", cy + 28.0f * sc, 3.2f, 0.949f, 0.965f, 0.980f);
+        LIND_TEXT_CENTER("EXIT AFTER BURNER?", cy + 74.0f * sc, 2.2f, 0.647f, 0.710f, 0.788f);
+
+        const float btn_w = 210.0f * sc;
+        const float btn_h = 54.0f * sc;
+        const float gap   = 24.0f * sc;
+        const float bx0   = cx + (cw - (btn_w * 2.0f + gap)) * 0.5f;
+        const float bx1   = bx0 + btn_w + gap;
+        const float by    = cy + 122.0f * sc;
+        const int sel     = g_exit_selected;
+
+        if (sel == 0) {
+            LIND_RECT(bx0 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, 0.95f, 0.97f, 1.0f, 1.0f);
+            LIND_RECT(bx0, by, btn_w, btn_h, 0.96f, 0.18f, 0.21f, 1.0f);
+        } else {
+            LIND_RECT(bx0, by, btn_w, btn_h, 0.65f, 0.10f, 0.13f, 1.0f);
+        }
+        if (sel == 1) {
+            LIND_RECT(bx1 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, 0.95f, 0.97f, 1.0f, 1.0f);
+            LIND_RECT(bx1, by, btn_w, btn_h, 0.16f, 0.72f, 0.98f, 1.0f);
+        } else {
+            LIND_RECT(bx1, by, btn_w, btn_h, 0.10f, 0.45f, 0.65f, 1.0f);
+        }
+
+        LIND_TEXT_IN_BOX("EXIT GAME", bx0, by, btn_w, btn_h, 2.2f, 0.98f, 0.99f, 1.0f);
+        LIND_TEXT_IN_BOX("CANCEL",    bx1, by, btn_w, btn_h, 2.2f, 0.98f, 0.99f, 1.0f);
+        LIND_TEXT_CENTER("A: CONFIRM   B: BACK", cy + 198.0f * sc, 1.7f, 0.56f, 0.63f, 0.72f);
+
+        #undef LIND_TEXT_IN_BOX
+        #undef LIND_TEXT_CENTER
+        #undef LIND_RECT
+        fn_disable(0x0BE2u /* GL_BLEND */);
+        fn_enable(0x0DE1u  /* GL_TEXTURE_2D */);
+    }
 
     fn_bind_tex(0x0DE1u, (uint32_t)prev_tex);
     fn_matrix_mode(0x1702u);
@@ -1199,11 +1346,52 @@ static void* deck_js_thread(void* arg) {
             }
         }
 
-        // Fallback exit on L1 + R1 only when launched standalone outside Teknux Penguin.
-        // When TEKNUX_HOST_EXIT_DIALOG=1, Teknux Penguin's universal Pause/Exit dialog handles L1 + R1.
-        if (!g_host_exit_dialog && (btn_state & (1u << 4)) && (btn_state & (1u << 5))) {
-            hook_log("L1+R1 standalone exit combo pressed -> exiting cleanly");
-            _exit(0);
+        // In-framebuffer Teknux Penguin Pause / Exit overlay (L1 + R1).
+        static uint32_t prev_btn_state = 0;
+        static int combo_latched = 0;
+        const uint32_t edge = btn_state & ~prev_btn_state;
+        prev_btn_state = btn_state;
+
+        const int combo_now = ((btn_state & (1u << 4)) && (btn_state & (1u << 5))) ? 1 : 0;
+        if (!g_host_exit_dialog && combo_now && !combo_latched) {
+            combo_latched = 1;
+            if (!g_exit_overlay_open) {
+                g_exit_selected = 1; /* Default to Cancel for safety */
+                g_exit_overlay_open = 1;
+                hook_log("Opened in-framebuffer Teknux Pause/Exit overlay (L1+R1)");
+            } else {
+                g_exit_overlay_open = 0;
+            }
+        } else if (!combo_now) {
+            combo_latched = 0;
+        }
+
+        if (g_exit_overlay_open) {
+            /* Suppress game inputs while exit confirmation is shown. */
+            g_p1_buttons  = 0;
+            g_p1_stick_x  = 0.0f;
+            g_p1_stick_y  = 0.0f;
+            g_p1_throttle = 0.0f;
+
+            if (lx < -18000 || hat_x < -16000) {
+                g_exit_selected = 0;
+            } else if (lx > 18000 || hat_x > 16000) {
+                g_exit_selected = 1;
+            }
+
+            if (edge & (1u << 0)) { /* A button: confirm */
+                if (g_exit_selected == 0) {
+                    hook_log("User confirmed Exit Game from overlay -> exiting cleanly");
+                    _exit(0);
+                } else {
+                    g_exit_overlay_open = 0;
+                }
+            } else if (edge & (1u << 1)) { /* B button: cancel */
+                g_exit_overlay_open = 0;
+            }
+
+            usleep(8000);
+            continue;
         }
 
         // Rising-edge coin insert on View / Back (button 6) or L3 (button 9)
