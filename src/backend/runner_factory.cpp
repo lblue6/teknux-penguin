@@ -6,6 +6,8 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace parrotlichii::backend {
 
@@ -117,11 +119,27 @@ std::string build_lindbergh_lib32_path(const std::filesystem::path& game_dir) {
         const std::filesystem::path home_dir(home);
         const std::filesystem::path steam_i386 =
             home_dir / ".local/share/Steam/steamapps/common/SteamLinuxRuntime/steam-runtime/usr/lib/i386-linux-gnu";
+        const std::filesystem::path legacy_i386 =
+            home_dir / ".local/share/Steam/steamapps/common/LegacySteamRuntime/steam-runtime/usr/lib/i386-linux-gnu";
+        const std::filesystem::path soldier_var =
+            home_dir / ".local/share/Steam/steamapps/common/SteamLinuxRuntime_soldier/var";
         const std::filesystem::path lutris_i386 =
             home_dir / ".var/app/net.lutris.Lutris/data/lutris/runtime/Ubuntu-18.04-i686";
         std::error_code ec;
         if (std::filesystem::is_directory(steam_i386, ec)) {
             parts.push_back(steam_i386.string());
+        }
+        if (std::filesystem::is_directory(legacy_i386, ec)) {
+            parts.push_back(legacy_i386.string());
+        }
+        if (std::filesystem::is_directory(soldier_var, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(soldier_var, ec)) {
+                const auto glu_dir = entry.path() / "usr/lib/i386-linux-gnu";
+                if (std::filesystem::is_regular_file(glu_dir / "libGLU.so.1", ec)) {
+                    parts.push_back(glu_dir.string());
+                    break;
+                }
+            }
         }
         if (std::filesystem::is_directory(lutris_i386, ec)) {
             parts.push_back(lutris_i386.string());
@@ -303,6 +321,28 @@ public:
             install_bundled_shim_if_available("deadheat", game_dir, "libdeadheat_hook.so", false);
             install_bundled_shim_if_available("deadheat", game_dir, "bezel.bmp", false);
 
+            // Disable arcade camera in data/csv/config.csv on Steam Deck (no /dev/video0).
+            const auto cfg_path = game_dir / "data" / "csv" / "config.csv";
+            std::error_code cfg_ec;
+            if (std::filesystem::is_regular_file(cfg_path, cfg_ec)) {
+                std::ifstream in(cfg_path);
+                if (in.is_open()) {
+                    std::ostringstream ss;
+                    ss << in.rdbuf();
+                    std::string content = ss.str();
+                    in.close();
+                    const std::string needle = "USE_CAMERA_DEVICE,TRUE";
+                    const size_t pos = content.find(needle);
+                    if (pos != std::string::npos) {
+                        content.replace(pos, needle.size(), "USE_CAMERA_DEVICE,FALSE");
+                        std::ofstream out(cfg_path, std::ios::trunc);
+                        if (out.is_open()) {
+                            out << content;
+                        }
+                    }
+                }
+            }
+
             const std::string lib32 = build_lindbergh_lib32_path(game_dir);
             cmd.runner_name = "Teknux Namco ES1 (Native 32-bit)";
             cmd.program = "env";
@@ -310,6 +350,8 @@ public:
             disable_gamescope_wsi_layer(cmd);
             cmd.arguments.push_back("ENABLE_GAMESCOPE_WSI=0");
             cmd.arguments.push_back("DISABLE_GAMESCOPE_WSI=1");
+            cmd.arguments.push_back("DH_SOUND_FIX=1");
+            cmd.arguments.push_back("DH_CAMERAFIX=1");
             cmd.arguments.push_back("LIBGL_DRIVERS_PATH=/usr/lib32/dri");
             cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
             cmd.arguments.push_back("LD_PRELOAD=libdeadheat_hook.so");

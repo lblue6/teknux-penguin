@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "../common/teknux_overlay_font.h"
@@ -432,6 +433,35 @@ DH_API void glXSwapBuffers(void* dpy, unsigned long drawable) {
     }
 }
 
+DH_API void SDL_GL_SwapBuffers(void) {
+    static void (*real_fn)(void) = NULL;
+    if (!real_fn) {
+        real_fn = (void (*)(void))dlsym(RTLD_NEXT, "SDL_GL_SwapBuffers");
+    }
+    draw_bezel_and_exit_overlay();
+    if (real_fn) {
+        real_fn();
+    }
+}
+
+DH_API void* SDL_SetVideoMode(int width, int height, int bpp, uint32_t flags) {
+    typedef void* (*SdlSetVideoModeFn)(int, int, int, uint32_t);
+    static SdlSetVideoModeFn real_fn = NULL;
+    if (!real_fn) {
+        real_fn = (SdlSetVideoModeFn)dlsym(RTLD_NEXT, "SDL_SetVideoMode");
+    }
+    /* Force 1280x800 borderless/fullscreen OpenGL window on Steam Deck so
+       4:3 pillarbox + left/right bezels + centered Exit overlay fit 1:1. */
+    g_host_win_w = 1280;
+    g_host_win_h = 800;
+    uint32_t new_flags = flags | 0x80000000u /* SDL_FULLSCREEN */;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "SDL_SetVideoMode(%dx%d bpp=%d flags=0x%x -> 1280x800 fullscreen)",
+             width, height, bpp, (unsigned)flags);
+    dh_log(buf);
+    return real_fn ? real_fn(1280, 800, bpp, new_flags) : NULL;
+}
+
 DH_API void glutSwapBuffers(void) {
     static void (*real_fn)(void) = NULL;
     if (!real_fn) {
@@ -518,9 +548,108 @@ static void* pad_thread_proc(void* arg) {
     return NULL;
 }
 
+/* ---------------------------------------------------------------------------
+ * Clean-room Namco ES1 / Dead Heat (rev 6273) binary patches for SteamOS AMD:
+ *  - Bypass Intel ICC __intel_new_proc_init_T / __intel_cpu_indicator_init
+ *    vendor check so Dead Heat runs natively on Steam Deck's AMD Zen 2 APU.
+ *  - Emulate HASP security dongle & PCB ID without external hardware.
+ *  - Route ALSA audio from surround51 -> sysdefault (Steam Deck stereo).
+ *  - Disable missing arcade camera buffer check and clean up exit paths.
+ * ------------------------------------------------------------------------- */
+static void unprotect_page(uintptr_t addr) {
+    uintptr_t page = addr & ~(uintptr_t)0xFFFu;
+    mprotect((void*)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+}
+
+static void write_jmp_detour(uintptr_t target_addr, void* dest_fn) {
+    unprotect_page(target_addr);
+    int32_t rel = (int32_t)((uintptr_t)dest_fn - target_addr - 5);
+    *(uint8_t*)target_addr = 0xE9u;
+    *(int32_t*)(target_addr + 1) = rel;
+}
+
+static int dh_hasp_login(int feature_id, void* vendor_code, int handle) {
+    (void)feature_id; (void)vendor_code; (void)handle;
+    return 0; /* HASP_SUCCESS */
+}
+
+static int dh_hasp_read(int handle, int fileid, int offset, int length, unsigned char* buffer) {
+    (void)handle; (void)fileid; (void)offset;
+    if (buffer && length > 0) {
+        memset(buffer, 0, (size_t)length);
+        const char* tag = "TEKNUXDH";
+        size_t n = strlen(tag);
+        if (n > (size_t)length) n = (size_t)length;
+        memcpy(buffer, tag, n);
+    }
+    return 0;
+}
+
+static int dh_hasp_decrypt(int handle, unsigned char* buffer, int length) {
+    (void)handle;
+    if (buffer && length > 0) {
+        memset(buffer, 0, (size_t)length);
+        const char* tag = "TEKNUXDH";
+        size_t n = strlen(tag);
+        if (n > (size_t)length) n = (size_t)length;
+        memcpy(buffer, tag, n);
+    }
+    return 0;
+}
+
+static int dh_get_pcbid(int obj) {
+    (void)obj;
+    const char* env_id = getenv("DH_PCB_ID");
+    return (env_id && env_id[0] != '\0') ? atoi(env_id) : 1;
+}
+
+static int dh_get_link_groupid(int obj, int arg) {
+    (void)obj; (void)arg;
+    return 1;
+}
+
+static void apply_deadheat_binary_patches(void) {
+    /* Verify we are loaded inside Dead Heat (rev 6273) a.elf by checking the
+       known __intel_new_proc_init_T call inside main (0x08054003: E8 18 B6 4A 00). */
+    const uint8_t* sig = (const uint8_t*)0x08054003u;
+    if (sig[0] != 0xE8u || sig[1] != 0x18u || sig[2] != 0xB6u || sig[3] != 0x4Au) {
+        dh_log("Binary signature mismatch; skipping Dead Heat rev 6273 binary patches");
+        return;
+    }
+
+    /* 1. Bypass Intel ICC CPU vendor check on AMD Steam Deck (Zen 2 supports SSSE3+). */
+    unprotect_page(0x084FF620u);
+    *(uint8_t*)0x084FF620u = 0xC3u; /* __intel_new_proc_init_T -> ret */
+    unprotect_page(0x084FECA0u);
+    *(uint8_t*)0x084FECA0u = 0xC3u; /* __intel_cpu_indicator_init -> ret */
+    *(uint32_t*)0x092FF24Cu = 0x00000800u; /* __intel_cpu_indicator = SSSE3/Core2 */
+
+    /* 2. HASP dongle & PCB ID detours. */
+    write_jmp_detour(0x084B9FD0u, (void*)&dh_hasp_login);
+    write_jmp_detour(0x084BADC8u, (void*)&dh_hasp_read);
+    write_jmp_detour(0x084BA248u, (void*)&dh_hasp_decrypt);
+    write_jmp_detour(0x08452890u, (void*)&dh_get_pcbid);
+    write_jmp_detour(0x08458500u, (void*)&dh_get_link_groupid);
+
+    /* 3. Route ALSA 5.1 surround -> sysdefault for Steam Deck stereo speakers. */
+    unprotect_page(0x0858E84Fu);
+    strcpy((char*)0x0858E84Fu, "sysdefault");
+
+    /* 4. Camera buffer check bypass + clean network/audio shutdown. */
+    unprotect_page(0x080A685Bu);
+    *(uint8_t*)0x080A685Bu = 0x00u;
+    unprotect_page(0x0845D9D0u);
+    *(uint8_t*)0x0845D9D0u = 0xC3u;
+    unprotect_page(0x08465C70u);
+    *(uint8_t*)0x08465C70u = 0xC3u;
+
+    dh_log("Applied AMD ICC CPU bypass + HASP + ALSA stereo + camera patches");
+}
+
 __attribute__((constructor))
 static void deadheat_shim_init(void) {
     dh_log("Dead Heat 32-bit OpenGL/4:3/Overlay shim initialized");
+    apply_deadheat_binary_patches();
     if (!g_pad_thread_started) {
         g_pad_thread_started = 1;
         pthread_t th;
