@@ -220,6 +220,10 @@ HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
         g_copy_h = 0;
         g_copy_fmt = D3DFMT_UNKNOWN;
     }
+    if (pp && !pp->Windowed) {
+        pp->Windowed = TRUE;
+        pp->FullScreen_RefreshRateInHz = 0;
+    }
     return g_orig_reset(dev, pp);
 }
 
@@ -417,6 +421,13 @@ HRESULT WINAPI hook_Present(
 HRESULT WINAPI hook_CreateDevice(
     IDirect3D9* d3d, UINT adapter, D3DDEVTYPE dev_type, HWND focus_hwnd,
     DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_dev) {
+    // Force borderless windowed presentation so DXVK scales AMContra's full
+    // backbuffer (both 4:3 bezels + centered exit overlay) cleanly to the
+    // clamped 1280x800 Steam Deck window without cropping the right/bottom edges.
+    if (pp && !pp->Windowed) {
+        pp->Windowed = TRUE;
+        pp->FullScreen_RefreshRateInHz = 0;
+    }
     const HRESULT hr = g_orig_create_device(d3d, adapter, dev_type, focus_hwnd, behavior_flags, pp, out_dev);
     if (SUCCEEDED(hr) && out_dev && *out_dev && !g_device_hooked) {
         g_device_hooked = true;
@@ -618,16 +629,26 @@ HWND WINAPI hook_CreateWindowExA(
     const bool is_amcontra =
         (lpClassName && reinterpret_cast<uintptr_t>(lpClassName) > 0xFFFF &&
          std::strstr(lpClassName, "AMCONTRA") != nullptr);
-    if (is_amcontra && (nWidth > 1280 || nHeight > 800)) {
-        // Keep AMContra's native 1920x1080 buffer so gamescope FSR scales it cleanly
-        // without double-resizing blur; only enforce borderless origin (0,0).
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    const int target_w = (sw > 0) ? sw : 1280;
+    const int target_h = (sh > 0) ? sh : 800;
+
+    if (is_amcontra) {
+        // Fit AMContra's borderless window exactly to the host display (e.g. 1280x800
+        // on Steam Deck Gaming Mode) so DXVK scales the full backbuffer + both 4:3
+        // bezels + centered Pause/Exit overlay without clipping the right/bottom edges.
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-            "CreateWindowExA('%s') keeping native %dx%d for sharp FSR scaling",
-            lpWindowName ? lpWindowName : "", nWidth, nHeight);
+            "CreateWindowExA('%s') clamping window %dx%d -> %dx%d borderless fullscreen",
+            lpWindowName ? lpWindowName : "", nWidth, nHeight, target_w, target_h);
         shim_log(buf);
+        dwExStyle = 0;
+        dwStyle = WS_POPUP | WS_VISIBLE;
         X = 0;
         Y = 0;
+        nWidth = target_w;
+        nHeight = target_h;
     }
     HWND hwnd = g_orig_CreateWindowExA(
         dwExStyle, lpClassName, lpWindowName, dwStyle,
@@ -646,7 +667,7 @@ HWND WINAPI hook_CreateWindowExA(
 
         if (!IsWindow(hwnd)) {
             // If AMCONTRA's original WndProc/CreateWindowExA failed in Wine, create a
-            // clean borderless 1280x800 window so D3D9 can initialize and render.
+            // clean borderless fullscreen window so D3D9 can initialize and render.
             static bool registered = false;
             if (!registered) {
                 WNDCLASSA wc{};
@@ -658,8 +679,9 @@ HWND WINAPI hook_CreateWindowExA(
             }
             hwnd = g_orig_CreateWindowExA(
                 0, "TeknuxContraWnd", "Contra: Evolution",
-                WS_POPUP | WS_VISIBLE, 0, 0, 1280, 800,
+                WS_POPUP | WS_VISIBLE, 0, 0, target_w, target_h,
                 nullptr, nullptr, hInstance, nullptr);
+            g_main_hwnd = hwnd;
             std::snprintf(buf, sizeof(buf),
                 "Fallback window created -> hwnd=%p isWin=%d",
                 static_cast<void*>(hwnd), IsWindow(hwnd) ? 1 : 0);
@@ -677,6 +699,20 @@ BOOL WINAPI hook_SetWindowPos(
             static_cast<void*>(hWnd));
         shim_log(buf);
         return TRUE;
+    }
+    if (hWnd == g_main_hwnd) {
+        const int sw = GetSystemMetrics(SM_CXSCREEN);
+        const int sh = GetSystemMetrics(SM_CYSCREEN);
+        const int target_w = (sw > 0) ? sw : 1280;
+        const int target_h = (sh > 0) ? sh : 800;
+        if (!(uFlags & SWP_NOMOVE)) {
+            X = 0;
+            Y = 0;
+        }
+        if (!(uFlags & SWP_NOSIZE) && (cx > target_w || cy > target_h)) {
+            cx = target_w;
+            cy = target_h;
+        }
     }
     return g_orig_SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
 }
