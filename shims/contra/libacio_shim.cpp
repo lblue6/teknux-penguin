@@ -69,11 +69,15 @@ Direct3DCreate9Fn    g_orig_d3d_create9   = nullptr;
 CreateDeviceFn       g_orig_create_device = nullptr;
 ResetFn              g_orig_reset         = nullptr;
 PresentFn            g_orig_present       = nullptr;
-IDirect3DTexture9*   g_bezel_tex          = nullptr;
-IDirect3DStateBlock9* g_state_block       = nullptr;
-bool                 g_bezel_load_tried   = false;
-bool                 g_device_hooked      = false;
-bool                 g_d3d9_hooked        = false;
+IDirect3DTexture9*    g_bezel_tex          = nullptr;
+IDirect3DSurface9*    g_copy_surf          = nullptr;
+UINT                  g_copy_w             = 0;
+UINT                  g_copy_h             = 0;
+D3DFORMAT             g_copy_fmt           = D3DFMT_UNKNOWN;
+IDirect3DStateBlock9* g_state_block        = nullptr;
+bool                  g_bezel_load_tried   = false;
+bool                  g_device_hooked      = false;
+bool                  g_d3d9_hooked        = false;
 
 bool patch_vtable_slot(void* com_obj, size_t index, void* replacement, void** out_orig) {
     if (!com_obj) {
@@ -165,17 +169,16 @@ void load_bezel_texture_if_needed(IDirect3DDevice9* dev) {
     }
 }
 
-void draw_solid_rect(IDirect3DDevice9* dev, float x, float y, float w, float h, D3DCOLOR color) {
-    const ColorVertex v[4] = {
-        {x,     y,     0.0f, 1.0f, color},
-        {x + w, y,     0.0f, 1.0f, color},
-        {x,     y + h, 0.0f, 1.0f, color},
-        {x + w, y + h, 0.0f, 1.0f, color},
-    };
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(ColorVertex));
+void append_solid_rect(std::vector<ColorVertex>& verts, float x, float y, float w, float h, D3DCOLOR color) {
+    const ColorVertex v0{x,     y,     0.0f, 1.0f, color};
+    const ColorVertex v1{x + w, y,     0.0f, 1.0f, color};
+    const ColorVertex v2{x,     y + h, 0.0f, 1.0f, color};
+    const ColorVertex v3{x + w, y + h, 0.0f, 1.0f, color};
+    verts.push_back(v0); verts.push_back(v1); verts.push_back(v2);
+    verts.push_back(v1); verts.push_back(v3); verts.push_back(v2);
 }
 
-void draw_text(IDirect3DDevice9* dev, const char* str, float ox, float oy, float ps, D3DCOLOR color) {
+void append_text(std::vector<ColorVertex>& verts, const char* str, float ox, float oy, float ps, D3DCOLOR color) {
     const size_t len = std::strlen(str);
     for (size_t i = 0; i < len; ++i) {
         uint8_t rows[7];
@@ -185,30 +188,37 @@ void draw_text(IDirect3DDevice9* dev, const char* str, float ox, float oy, float
                 if (rows[ry] & (1u << (4 - rx))) {
                     const float px = ox + (static_cast<float>(i) * 6.0f + static_cast<float>(rx)) * ps;
                     const float py = oy + static_cast<float>(ry) * ps;
-                    draw_solid_rect(dev, px, py, ps, ps, color);
+                    append_solid_rect(verts, px, py, ps, ps, color);
                 }
             }
         }
     }
 }
 
-void draw_text_centered(IDirect3DDevice9* dev, const char* str, float W, float cy, float ps, D3DCOLOR color) {
+void append_text_centered(std::vector<ColorVertex>& verts, const char* str, float W, float cy, float ps, D3DCOLOR color) {
     const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
-    draw_text(dev, str, (W - tw) * 0.5f, cy, ps, color);
+    append_text(verts, str, (W - tw) * 0.5f, cy, ps, color);
 }
 
-void draw_text_in_box(
-    IDirect3DDevice9* dev, const char* str,
+void append_text_in_box(
+    std::vector<ColorVertex>& verts, const char* str,
     float bx, float by, float bw, float bh, float ps, D3DCOLOR color) {
     const float tw = static_cast<float>(std::strlen(str)) * 6.0f * ps - ps;
     const float th = 7.0f * ps;
-    draw_text(dev, str, bx + (bw - tw) * 0.5f, by + (bh - th) * 0.5f, ps, color);
+    append_text(verts, str, bx + (bw - tw) * 0.5f, by + (bh - th) * 0.5f, ps, color);
 }
 
 HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     if (g_state_block) {
         g_state_block->Release();
         g_state_block = nullptr;
+    }
+    if (g_copy_surf) {
+        g_copy_surf->Release();
+        g_copy_surf = nullptr;
+        g_copy_w = 0;
+        g_copy_h = 0;
+        g_copy_fmt = D3DFMT_UNKNOWN;
     }
     return g_orig_reset(dev, pp);
 }
@@ -226,12 +236,36 @@ HRESULT WINAPI hook_Present(
             if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
                 D3DSURFACE_DESC desc{};
                 bb->GetDesc(&desc);
-                bb->Release();
 
                 const int bb_w = static_cast<int>(desc.Width);
                 const int bb_h = static_cast<int>(desc.Height);
                 const int target_w = (bb_h * 4) / 3;
                 const int off_x = (bb_w > target_w) ? (bb_w - target_w) / 2 : 0;
+
+                // Scale Contra's full-width render cleanly into the centered 4:3 region
+                // via GPU StretchRect so the side bezel strips never clip gameplay or HUD.
+                if (off_x > 0) {
+                    if (!g_copy_surf || g_copy_w != desc.Width || g_copy_h != desc.Height || g_copy_fmt != desc.Format) {
+                        if (g_copy_surf) {
+                            g_copy_surf->Release();
+                            g_copy_surf = nullptr;
+                        }
+                        if (SUCCEEDED(dev->CreateRenderTarget(
+                                desc.Width, desc.Height, desc.Format,
+                                D3DMULTISAMPLE_NONE, 0, FALSE, &g_copy_surf, nullptr)) && g_copy_surf) {
+                            g_copy_w = desc.Width;
+                            g_copy_h = desc.Height;
+                            g_copy_fmt = desc.Format;
+                        }
+                    }
+                    if (g_copy_surf) {
+                        if (SUCCEEDED(dev->StretchRect(bb, nullptr, g_copy_surf, nullptr, D3DTEXF_NONE))) {
+                            RECT dst_4x3{off_x, 0, off_x + target_w, bb_h};
+                            dev->StretchRect(g_copy_surf, nullptr, bb, &dst_4x3, D3DTEXF_LINEAR);
+                        }
+                    }
+                }
+                bb->Release();
 
                 if ((g_bezel_tex && off_x > 0) || overlay_open) {
                     if (!g_state_block) {
@@ -247,11 +281,21 @@ HRESULT WINAPI hook_Present(
                         dev->SetVertexShader(nullptr);
                         dev->SetPixelShader(nullptr);
                         dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
                         dev->SetRenderState(D3DRS_LIGHTING, FALSE);
                         dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
                         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
                         dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
                         dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_CLIPPING, FALSE);
+                        dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+                        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
+                        dev->SetTexture(1, nullptr);
+                        dev->SetTexture(2, nullptr);
+                        dev->SetTexture(3, nullptr);
+                        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+                        dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
                         // 1. Draw custom 4:3 Contra arcade bezel strips on left & right pillarbox edges.
                         if (g_bezel_tex && off_x > 0) {
@@ -286,7 +330,7 @@ HRESULT WINAPI hook_Present(
                             dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, right_quad, sizeof(TexVertex));
                         }
 
-                        // 2. Draw Teknux Penguin Pause / Exit overlay when L1 + R1 is active.
+                        // 2. Draw batched Teknux Penguin Pause / Exit overlay when L1 + R1 is active.
                         if (overlay_open) {
                             dev->SetTexture(0, nullptr);
                             dev->SetFVF(kFvfColor);
@@ -304,20 +348,24 @@ HRESULT WINAPI hook_Present(
                             const float sy = H / 800.0f;
                             const float sc = (sx < sy) ? sx : sy;
 
-                            draw_solid_rect(dev, 0.0f, 0.0f, W, H, D3DCOLOR_ARGB(155, 0, 0, 0));
+                            static std::vector<ColorVertex> verts;
+                            verts.clear();
+                            verts.reserve(4096);
+
+                            append_solid_rect(verts, 0.0f, 0.0f, W, H, D3DCOLOR_ARGB(160, 0, 0, 0));
 
                             const float cw = 520.0f * sc;
                             const float ch = 240.0f * sc;
                             const float cx = (W - cw) * 0.5f;
                             const float cy = (H - ch) * 0.5f;
 
-                            draw_solid_rect(dev, cx - 2.0f * sc, cy - 2.0f * sc, cw + 4.0f * sc, ch + 4.0f * sc, D3DCOLOR_ARGB(255, 42, 54, 72));
-                            draw_solid_rect(dev, cx, cy, cw, ch, D3DCOLOR_ARGB(250, 21, 28, 38));
-                            draw_solid_rect(dev, cx, cy, cw, 5.0f * sc, D3DCOLOR_ARGB(255, 224, 26, 34));
-                            draw_solid_rect(dev, cx, cy + ch - 4.0f * sc, cw, 4.0f * sc, D3DCOLOR_ARGB(255, 27, 161, 226));
+                            append_solid_rect(verts, cx - 2.0f * sc, cy - 2.0f * sc, cw + 4.0f * sc, ch + 4.0f * sc, D3DCOLOR_ARGB(255, 42, 54, 72));
+                            append_solid_rect(verts, cx, cy, cw, ch, D3DCOLOR_ARGB(250, 21, 28, 38));
+                            append_solid_rect(verts, cx, cy, cw, 5.0f * sc, D3DCOLOR_ARGB(255, 224, 26, 34));
+                            append_solid_rect(verts, cx, cy + ch - 4.0f * sc, cw, 4.0f * sc, D3DCOLOR_ARGB(255, 27, 161, 226));
 
-                            draw_text_centered(dev, "TEKNUX PENGUIN", W, cy + 28.0f * sc, 3.2f * sc, D3DCOLOR_ARGB(255, 242, 246, 250));
-                            draw_text_centered(dev, "EXIT CONTRA?",   W, cy + 74.0f * sc, 2.2f * sc, D3DCOLOR_ARGB(255, 165, 181, 201));
+                            append_text_centered(verts, "TEKNUX PENGUIN", W, cy + 28.0f * sc, 3.2f * sc, D3DCOLOR_ARGB(255, 242, 246, 250));
+                            append_text_centered(verts, "EXIT CONTRA?",   W, cy + 74.0f * sc, 2.2f * sc, D3DCOLOR_ARGB(255, 165, 181, 201));
 
                             const float btn_w = 210.0f * sc;
                             const float btn_h = 54.0f * sc;
@@ -328,21 +376,29 @@ HRESULT WINAPI hook_Present(
                             const LONG sel    = InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0);
 
                             if (sel == 0) {
-                                draw_solid_rect(dev, bx0 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
-                                draw_solid_rect(dev, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 245, 46, 54));
+                                append_solid_rect(verts, bx0 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
+                                append_solid_rect(verts, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 245, 46, 54));
                             } else {
-                                draw_solid_rect(dev, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 165, 26, 33));
+                                append_solid_rect(verts, bx0, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 165, 26, 33));
                             }
                             if (sel == 1) {
-                                draw_solid_rect(dev, bx1 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
-                                draw_solid_rect(dev, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 41, 184, 250));
+                                append_solid_rect(verts, bx1 - 3.0f * sc, by - 3.0f * sc, btn_w + 6.0f * sc, btn_h + 6.0f * sc, D3DCOLOR_ARGB(255, 245, 248, 255));
+                                append_solid_rect(verts, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 41, 184, 250));
                             } else {
-                                draw_solid_rect(dev, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 26, 115, 166));
+                                append_solid_rect(verts, bx1, by, btn_w, btn_h, D3DCOLOR_ARGB(255, 26, 115, 166));
                             }
 
-                            draw_text_in_box(dev, "EXIT GAME", bx0, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
-                            draw_text_in_box(dev, "CANCEL",    bx1, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
-                            draw_text_centered(dev, "A: CONFIRM   B: BACK", W, cy + 198.0f * sc, 1.7f * sc, D3DCOLOR_ARGB(255, 143, 161, 184));
+                            append_text_in_box(verts, "EXIT GAME", bx0, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
+                            append_text_in_box(verts, "CANCEL",    bx1, by, btn_w, btn_h, 2.2f * sc, D3DCOLOR_ARGB(255, 250, 252, 255));
+                            append_text_centered(verts, "A: CONFIRM   B: BACK", W, cy + 198.0f * sc, 1.7f * sc, D3DCOLOR_ARGB(255, 143, 161, 184));
+
+                            if (!verts.empty()) {
+                                dev->DrawPrimitiveUP(
+                                    D3DPT_TRIANGLELIST,
+                                    static_cast<UINT>(verts.size() / 3),
+                                    verts.data(),
+                                    sizeof(ColorVertex));
+                            }
                         }
 
                         dev->EndScene();
@@ -1010,25 +1066,59 @@ void poll_inputs() {
     constexpr SHORT kDeadzone = 12000;
 
     // In-framebuffer Teknux Penguin Pause / Exit overlay (L1 + R1 or ESC).
-    // Drawn directly inside AMContra's D3D9 Present() so it is always visible in
-    // SteamOS Gaming Mode (Gamescope) without fighting XWayland window focus.
-    static WORD s_prev_overlay_btns = 0;
-    static bool s_combo_latched = false;
-    const WORD btn_edge = static_cast<WORD>(btns & ~s_prev_overlay_btns);
-    s_prev_overlay_btns = btns;
+    // Rate-limited and debounced so concurrent calls from input_pump_thread_proc
+    // and ac_io_hbhi_update never drop or double-fire button edges.
+    static DWORD s_last_overlay_tick = 0;
+    static DWORD s_overlay_opened_ms = 0;
+    static WORD  s_prev_overlay_btns = 0;
+    static bool  s_prev_enter_key    = false;
+    static bool  s_combo_latched     = false;
 
-    const bool exit_combo =
-        ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
-    if (exit_combo && !s_combo_latched) {
-        s_combo_latched = true;
-        if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
-            InterlockedExchange(&g_exit_overlay_selected, 1); // Default to Cancel
-            shim_log("Opened in-framebuffer D3D9 Pause/Exit overlay (L1+R1 / ESC)");
-        } else {
-            InterlockedExchange(&g_exit_dialog_open, 0);
+    const DWORD now_ms = GetTickCount();
+    if (now_ms - s_last_overlay_tick >= 14) {
+        s_last_overlay_tick = now_ms;
+        const WORD btn_edge = static_cast<WORD>(btns & ~s_prev_overlay_btns);
+        s_prev_overlay_btns = btns;
+        const bool enter_now = read_key(VK_RETURN);
+        const bool enter_edge = enter_now && !s_prev_enter_key;
+        s_prev_enter_key = enter_now;
+
+        const bool exit_combo =
+            ((btns & (kPadL1 | kPadR1)) == (kPadL1 | kPadR1)) || read_key(VK_ESCAPE);
+        if (exit_combo && !s_combo_latched) {
+            s_combo_latched = true;
+            if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 0) == 0) {
+                InterlockedExchange(&g_exit_overlay_selected, 1); // Default to Cancel
+                s_overlay_opened_ms = now_ms;
+                shim_log("Opened in-framebuffer D3D9 Pause/Exit overlay (L1+R1 / ESC)");
+            } else {
+                InterlockedExchange(&g_exit_dialog_open, 0);
+            }
+        } else if (!exit_combo) {
+            s_combo_latched = false;
         }
-    } else if (!exit_combo) {
-        s_combo_latched = false;
+
+        if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0) {
+            if ((btns & kPadLeft) || lx < -18000 || read_key(VK_LEFT)) {
+                InterlockedExchange(&g_exit_overlay_selected, 0);
+            } else if ((btns & kPadRight) || lx > 18000 || read_key(VK_RIGHT)) {
+                InterlockedExchange(&g_exit_overlay_selected, 1);
+            }
+
+            // 200 ms debounce prevents accidental confirm while releasing L1+R1.
+            if (now_ms - s_overlay_opened_ms >= 200) {
+                if ((btn_edge & kPadA) || enter_edge) {
+                    if (InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0) == 0) {
+                        shim_log("User confirmed Exit Game from D3D9 overlay");
+                        ExitProcess(0);
+                    } else {
+                        InterlockedExchange(&g_exit_dialog_open, 0);
+                    }
+                } else if (btn_edge & kPadB) {
+                    InterlockedExchange(&g_exit_dialog_open, 0);
+                }
+            }
+        }
     }
 
     if (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0) {
@@ -1036,23 +1126,6 @@ void poll_inputs() {
         std::memset(&g_input, 0, sizeof(g_input));
         InterlockedExchange(&g_pad_held_bits, 0);
         InterlockedExchange(&g_pad_trig_pending, 0);
-
-        if ((btns & kPadLeft) || lx < -18000 || read_key(VK_LEFT)) {
-            InterlockedExchange(&g_exit_overlay_selected, 0);
-        } else if ((btns & kPadRight) || lx > 18000 || read_key(VK_RIGHT)) {
-            InterlockedExchange(&g_exit_overlay_selected, 1);
-        }
-
-        if ((btn_edge & kPadA) || read_key(VK_RETURN)) {
-            if (InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0) == 0) {
-                shim_log("User confirmed Exit Game from D3D9 overlay");
-                ExitProcess(0);
-            } else {
-                InterlockedExchange(&g_exit_dialog_open, 0);
-            }
-        } else if (btn_edge & kPadB) {
-            InterlockedExchange(&g_exit_dialog_open, 0);
-        }
         return;
     }
 

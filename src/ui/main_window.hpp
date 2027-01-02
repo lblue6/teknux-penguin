@@ -10,6 +10,8 @@
 #include <QListWidget>
 #include <QMainWindow>
 #include <QTableWidget>
+#include <QTimer>
+#include <cstdint>
 #include <vector>
 
 namespace parrotlichii::ui {
@@ -23,6 +25,7 @@ class MainWindow final : public QMainWindow {
 
 public:
     explicit MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QWidget* parent = nullptr);
+    ~MainWindow() override;
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -34,10 +37,16 @@ private:
     void apply_filters();
     void open_game_file(const QString& file_path);
     void handle_launch(const QString& game_id, bool test_menu);
+    void open_settings_dialog();
+    void open_scan_games_dialog();
+    void poll_ui_gamepad();
+    void move_game_selection(int delta);
+    void move_category_selection(int delta);
     const core::GameEntry* find_game(const QString& game_id) const;
 
     QString teknoparrot_root_;
     bool steam_deck_mode_ = false;
+    bool game_running_ = false;
     core::AppSettings settings_;
     std::vector<core::GameEntry> all_games_;
     std::vector<size_t> filtered_indices_;
@@ -50,6 +59,20 @@ private:
     QLabel* count_label_ = nullptr;
     QTableWidget* game_table_ = nullptr;
     QLabel* status_label_ = nullptr;
+
+    // Native Linux / Steam Deck gamepad UI navigation state (/dev/input/js*).
+    QTimer* ui_pad_timer_ = nullptr;
+    int js_fd_ = -1;
+    uint32_t pad_btn_state_ = 0;
+    uint32_t pad_prev_btn_state_ = 0;
+    int16_t pad_stick_x_ = 0;
+    int16_t pad_stick_y_ = 0;
+    int16_t pad_hat_x_ = 0;
+    int16_t pad_hat_y_ = 0;
+    int pad_dir_y_ = 0;
+    int pad_dir_x_ = 0;
+    int pad_repeat_y_ticks_ = 0;
+    int pad_repeat_x_ticks_ = 0;
 };
 
 } // namespace parrotlichii::ui

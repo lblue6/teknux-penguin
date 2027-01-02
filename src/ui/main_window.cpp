@@ -15,9 +15,12 @@
 #include "ui/theme.hpp"
 
 #ifdef __linux__
+#include <fcntl.h>
+#include <linux/joystick.h>
 #include <unistd.h>
 #endif
 
+#include <QApplication>
 #include <QBrush>
 #include <QColor>
 #include <QCoreApplication>
@@ -54,6 +57,19 @@ MainWindow::MainWindow(const QString& teknoparrot_root, bool steam_deck_mode, QW
 
     setup_ui(steam_deck_mode_);
     load_library();
+
+    ui_pad_timer_ = new QTimer(this);
+    connect(ui_pad_timer_, &QTimer::timeout, this, &MainWindow::poll_ui_gamepad);
+    ui_pad_timer_->start(16);
+}
+
+MainWindow::~MainWindow() {
+#ifdef __linux__
+    if (js_fd_ >= 0) {
+        ::close(js_fd_);
+        js_fd_ = -1;
+    }
+#endif
 }
 
 void MainWindow::setup_ui(bool steam_deck_mode) {
@@ -230,21 +246,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         handle_launch(id, false);
     });
     connect(spotlight_, &SpotlightHeader::settings_requested, this, [this]() {
-        SettingsDialog dlg(settings_, this);
-        if (dlg.exec() == QDialog::Accepted) {
-            const auto updated = dlg.result_settings();
-            const bool root_changed = (updated.teknoparrot_root != settings_.teknoparrot_root);
-            settings_ = updated;
-            settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
-            if (root_changed && !settings_.teknoparrot_root.empty()) {
-                teknoparrot_root_ = QString::fromStdString(settings_.teknoparrot_root);
-                load_library();
-            } else {
-                const QString fp_state = settings_.free_play ? "Free Play: ON" : "Credits: Numeric";
-                const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
-                status_label_->setText(QString("Settings saved  |  %1  |  %2").arg(fp_state, bios_state));
-            }
-        }
+        open_settings_dialog();
     });
     connect(spotlight_, &SpotlightHeader::add_to_steam_requested, this, [this](const QString& id) {
         const auto* game = find_game(id);
@@ -283,25 +285,188 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     });
 
     connect(scan_btn, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(
-            this, "Select Games Folder (may also contain BIOS / EmuMediaBoard)");
-        if (dir.isEmpty()) {
+        open_scan_games_dialog();
+    });
+}
+
+void MainWindow::open_settings_dialog() {
+    SettingsDialog dlg(settings_, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        const auto updated = dlg.result_settings();
+        const bool root_changed = (updated.teknoparrot_root != settings_.teknoparrot_root);
+        settings_ = updated;
+        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
+        if (root_changed && !settings_.teknoparrot_root.empty()) {
+            teknoparrot_root_ = QString::fromStdString(settings_.teknoparrot_root);
+            load_library();
+        } else {
+            const QString fp_state = settings_.free_play ? "Free Play: ON" : "Credits: Numeric";
+            const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
+            status_label_->setText(QString("Settings saved  |  %1  |  %2").arg(fp_state, bios_state));
+        }
+    }
+}
+
+void MainWindow::open_scan_games_dialog() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, "Select Games Folder (may also contain BIOS / EmuMediaBoard)");
+    if (dir.isEmpty()) {
+        return;
+    }
+    settings_.last_games_dir = dir.toStdString();
+    if (std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "EmuMediaBoard") ||
+        std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "fpr21042_m29w160et.bin")) {
+        settings_.bios_dir = dir.toStdString();
+    }
+    settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
+
+    core::LibraryScanner scanner(teknoparrot_root_.toStdString());
+    const size_t found = scanner.scan_game_directories(all_games_, {dir.toStdString()});
+    core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
+    const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
+    status_label_->setText(QString("Matched %1 installed game(s)  |  %2").arg(found).arg(bios_state));
+    apply_filters();
+}
+
+void MainWindow::move_game_selection(int delta) {
+    if (!game_table_ || game_table_->rowCount() == 0) {
+        return;
+    }
+    const int count = game_table_->rowCount();
+    int row = game_table_->currentRow();
+    if (row < 0) {
+        row = 0;
+    } else {
+        row = std::clamp(row + delta, 0, count - 1);
+    }
+    game_table_->selectRow(row);
+    if (auto* item = game_table_->item(row, 0)) {
+        game_table_->scrollToItem(item, QAbstractItemView::EnsureVisible);
+    }
+}
+
+void MainWindow::move_category_selection(int delta) {
+    if (!sidebar_nav_ || sidebar_nav_->count() == 0) {
+        return;
+    }
+    const int count = sidebar_nav_->count();
+    int row = sidebar_nav_->currentRow();
+    if (row < 0) {
+        row = 0;
+    } else {
+        row = (row + delta + count) % count;
+    }
+    sidebar_nav_->setCurrentRow(row);
+}
+
+void MainWindow::poll_ui_gamepad() {
+#ifdef __linux__
+    if (game_running_ || !isVisible() || QApplication::activeModalWidget() != nullptr) {
+        if (js_fd_ >= 0) {
+            ::close(js_fd_);
+            js_fd_ = -1;
+        }
+        pad_btn_state_ = 0;
+        pad_prev_btn_state_ = 0;
+        pad_dir_y_ = 0;
+        pad_dir_x_ = 0;
+        return;
+    }
+
+    if (js_fd_ < 0) {
+        for (int idx = 0; idx < 4; ++idx) {
+            const std::string path = "/dev/input/js" + std::to_string(idx);
+            const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) {
+                js_fd_ = fd;
+                pad_btn_state_ = 0;
+                pad_prev_btn_state_ = 0;
+                pad_stick_x_ = 0;
+                pad_stick_y_ = 0;
+                pad_hat_x_ = 0;
+                pad_hat_y_ = 0;
+                break;
+            }
+        }
+        if (js_fd_ < 0) {
             return;
         }
-        settings_.last_games_dir = dir.toStdString();
-        if (std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "EmuMediaBoard") ||
-            std::filesystem::exists(std::filesystem::path(dir.toStdString()) / "fpr21042_m29w160et.bin")) {
-            settings_.bios_dir = dir.toStdString();
-        }
-        settings_.save((steamos::XdgPaths::config_dir() / "settings.ini").string());
+    }
 
-        core::LibraryScanner scanner(teknoparrot_root_.toStdString());
-        const size_t found = scanner.scan_game_directories(all_games_, {dir.toStdString()});
-        core::LibraryCache::save(steamos::XdgPaths::data_dir() / "library_cache.tsv", all_games_);
-        const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
-        status_label_->setText(QString("Matched %1 installed game(s)  |  %2").arg(found).arg(bios_state));
-        apply_filters();
-    });
+    struct js_event ev{};
+    while (::read(js_fd_, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev))) {
+        const uint8_t type = ev.type & ~JS_EVENT_INIT;
+        if (type == JS_EVENT_BUTTON && ev.number < 32) {
+            if (ev.value) {
+                pad_btn_state_ |= (1u << ev.number);
+            } else {
+                pad_btn_state_ &= ~(1u << ev.number);
+            }
+        } else if (type == JS_EVENT_AXIS) {
+            if (ev.number == 0)      pad_stick_x_ = ev.value;
+            else if (ev.number == 1) pad_stick_y_ = ev.value;
+            else if (ev.number == 6) pad_hat_x_ = ev.value;
+            else if (ev.number == 7) pad_hat_y_ = ev.value;
+        }
+    }
+
+    const uint32_t edge = pad_btn_state_ & ~pad_prev_btn_state_;
+    pad_prev_btn_state_ = pad_btn_state_;
+
+    // Vertical navigation: D-Pad Up/Down or Left Stick Up/Down moves through the game list.
+    int dir_y = 0;
+    if (pad_hat_y_ < -16000 || pad_stick_y_ < -18000) dir_y = -1;
+    else if (pad_hat_y_ > 16000 || pad_stick_y_ > 18000) dir_y = 1;
+
+    if (dir_y != 0) {
+        if (dir_y != pad_dir_y_) {
+            move_game_selection(dir_y);
+            pad_dir_y_ = dir_y;
+            pad_repeat_y_ticks_ = 17; // ~270 ms initial delay
+        } else if (--pad_repeat_y_ticks_ <= 0) {
+            move_game_selection(dir_y);
+            pad_repeat_y_ticks_ = 6; // ~96 ms repeat rate
+        }
+    } else {
+        pad_dir_y_ = 0;
+        pad_repeat_y_ticks_ = 0;
+    }
+
+    // Horizontal navigation: D-Pad Left/Right, Left Stick Left/Right, or L1/R1 switches category.
+    int dir_x = 0;
+    if (pad_hat_x_ < -16000 || pad_stick_x_ < -20000) dir_x = -1;
+    else if (pad_hat_x_ > 16000 || pad_stick_x_ > 20000) dir_x = 1;
+
+    if (dir_x != 0) {
+        if (dir_x != pad_dir_x_) {
+            move_category_selection(dir_x);
+            pad_dir_x_ = dir_x;
+            pad_repeat_x_ticks_ = 20;
+        } else if (--pad_repeat_x_ticks_ <= 0) {
+            move_category_selection(dir_x);
+            pad_repeat_x_ticks_ = 12;
+        }
+    } else {
+        pad_dir_x_ = 0;
+        pad_repeat_x_ticks_ = 0;
+    }
+
+    if (edge & (1u << 4)) { // L1: previous category
+        move_category_selection(-1);
+    } else if (edge & (1u << 5)) { // R1: next category
+        move_category_selection(1);
+    } else if (edge & (1u << 0)) { // A: launch selected game
+        const int row = game_table_ ? game_table_->currentRow() : -1;
+        if (row >= 0 && static_cast<size_t>(row) < filtered_indices_.size()) {
+            const auto& selected = all_games_[filtered_indices_[static_cast<size_t>(row)]];
+            handle_launch(QString::fromStdString(selected.id), false);
+        }
+    } else if ((edge & (1u << 3)) || (edge & (1u << 7))) { // Y or Start: Settings
+        open_settings_dialog();
+    } else if (edge & (1u << 2)) { // X: Scan Games Folder
+        open_scan_games_dialog();
+    }
+#endif
 }
 
 void MainWindow::load_library() {
@@ -326,7 +491,7 @@ void MainWindow::load_library() {
 
     const QString bios_state = settings_.has_chihiro_bios() ? "BIOS: OK" : "BIOS: missing";
     const QString udev_state = steamos::UdevChecker::is_input_rule_installed() ? "udev: OK" : "udev: missing";
-    status_label_->setText(QString("%1 compatible games (%2 cached)  |  %3  |  %4")
+    status_label_->setText(QString("%1 games (%2 cached)  |  D-Pad/Stick: Move  |  L1/R1: Filter  |  A: Play  |  Y: Settings  |  %3  |  %4")
         .arg(all_games_.size()).arg(restored).arg(bios_state).arg(udev_state));
 }
 
@@ -563,6 +728,7 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
 
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
         [this, process, game_title, qt_log_file](int exit_code, QProcess::ExitStatus) {
+            game_running_ = false;
             if (steam_deck_mode_) {
                 showFullScreen();
                 raise();
@@ -586,6 +752,13 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
             QString("Could not start:\n%1 %2\n\nLog: %3")
                 .arg(QString::fromStdString(cmd.program), qt_args.join(' '), qt_log_file));
     } else {
+        game_running_ = true;
+#ifdef __linux__
+        if (js_fd_ >= 0) {
+            ::close(js_fd_);
+            js_fd_ = -1;
+        }
+#endif
         // In Steam Deck Gaming Mode (Gamescope), hide the launcher window while a game
         // runs so Gamescope unconditionally focuses and displays the game's surface.
         if (steam_deck_mode_) {
