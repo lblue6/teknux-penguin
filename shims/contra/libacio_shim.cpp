@@ -36,6 +36,7 @@ constexpr WORD kPadY      = 0x8000;
 HWND g_main_hwnd = nullptr;
 volatile LONG g_exit_dialog_open = 0;
 volatile LONG g_exit_overlay_selected = 1; // 0 = EXIT GAME, 1 = CANCEL
+void shim_log(const char* msg);
 
 // ---------------------------------------------------------------------------
 // Direct3D 9 Bezel & In-Framebuffer Teknux Penguin Pause/Exit Overlay
@@ -71,11 +72,12 @@ CreateDeviceFn        g_orig_create_device = nullptr;
 ResetFn               g_orig_reset         = nullptr;
 EndSceneFn            g_orig_end_scene     = nullptr;
 PresentFn             g_orig_present       = nullptr;
+HWND                  g_device_hwnd        = nullptr;
 IDirect3DTexture9*    g_bezel_tex          = nullptr;
-IDirect3DSurface9*    g_copy_surf          = nullptr;
-UINT                  g_copy_w             = 0;
-UINT                  g_copy_h             = 0;
-D3DFORMAT             g_copy_fmt           = D3DFMT_UNKNOWN;
+IDirect3DTexture9*    g_frame_tex          = nullptr;
+UINT                  g_frame_w            = 0;
+UINT                  g_frame_h            = 0;
+D3DFORMAT             g_frame_fmt          = D3DFMT_UNKNOWN;
 IDirect3DStateBlock9* g_state_block        = nullptr;
 bool                  g_bezel_load_tried   = false;
 bool                  g_device_hooked      = false;
@@ -224,18 +226,18 @@ HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
         g_state_block->Release();
         g_state_block = nullptr;
     }
-    if (g_copy_surf) {
-        g_copy_surf->Release();
-        g_copy_surf = nullptr;
-        g_copy_w = 0;
-        g_copy_h = 0;
-        g_copy_fmt = D3DFMT_UNKNOWN;
+    if (g_frame_tex) {
+        g_frame_tex->Release();
+        g_frame_tex = nullptr;
+        g_frame_w = 0;
+        g_frame_h = 0;
+        g_frame_fmt = D3DFMT_UNKNOWN;
     }
     g_scene_rendered = false;
     if (pp) {
-        // Keep AMContra's native backbuffer dimensions (1920x1080) so its hardcoded
-        // 2D/HUD coordinates never clip, while forcing borderless windowed present
-        // so DXVK scales the full frame cleanly into the 1280x800 Steam Deck window.
+        if (pp->hDeviceWindow && IsWindow(pp->hDeviceWindow)) {
+            g_device_hwnd = pp->hDeviceWindow;
+        }
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
         pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -247,26 +249,34 @@ HRESULT WINAPI hook_Present(
     IDirect3DDevice9* dev,
     const RECT* /*src_rect*/, const RECT* /*dst_rect*/,
     HWND dst_hwnd, const RGNDATA* /*dirty_rgn*/) {
+    const int disp_sw = GetSystemMetrics(SM_CXSCREEN);
+    const int disp_sh = GetSystemMetrics(SM_CYSCREEN);
+    const int host_w = (disp_sw > 0) ? disp_sw : 1280;
+    const int host_h = (disp_sh > 0) ? disp_sh : 800;
+    HWND present_hwnd = dst_hwnd ? dst_hwnd : (g_device_hwnd ? g_device_hwnd : g_main_hwnd);
+    int present_bb_w = host_w;
+    int present_bb_h = host_h;
+
+    if (present_hwnd && IsWindow(present_hwnd)) {
+        RECT win_rc{};
+        if (GetWindowRect(present_hwnd, &win_rc) &&
+            (win_rc.left != 0 || win_rc.top != 0 ||
+             (win_rc.right - win_rc.left) != host_w ||
+             (win_rc.bottom - win_rc.top) != host_h)) {
+            LONG_PTR style = GetWindowLongPtrA(present_hwnd, GWL_STYLE);
+            style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU);
+            style |= WS_POPUP | WS_VISIBLE;
+            SetWindowLongPtrA(present_hwnd, GWL_STYLE, style);
+            SetWindowPos(present_hwnd, HWND_TOP, 0, 0, host_w, host_h,
+                         SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
     if (dev) {
         load_bezel_texture_if_needed(dev);
         const bool overlay_open = (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0);
 
-        // Enforce exact host display client rect on AMContra's main window so
-        // DXVK never crops the right bezel or bottom of the exit dialog.
-        if (g_main_hwnd && IsWindow(g_main_hwnd)) {
-            RECT rc{};
-            const int sw = GetSystemMetrics(SM_CXSCREEN);
-            const int sh = GetSystemMetrics(SM_CYSCREEN);
-            const int target_w = (sw > 0) ? sw : 1280;
-            const int target_h = (sh > 0) ? sh : 800;
-            if (GetClientRect(g_main_hwnd, &rc) &&
-                ((rc.right - rc.left) != target_w || (rc.bottom - rc.top) != target_h)) {
-                SetWindowPos(g_main_hwnd, HWND_TOP, 0, 0, target_w, target_h,
-                             SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
-        }
-
-        if (g_bezel_tex || overlay_open) {
+        if (true) {
             IDirect3DSurface9* bb = nullptr;
             if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
                 D3DSURFACE_DESC desc{};
@@ -274,49 +284,54 @@ HRESULT WINAPI hook_Present(
 
                 const int bb_w = static_cast<int>(desc.Width);
                 const int bb_h = static_cast<int>(desc.Height);
-                const int sw = GetSystemMetrics(SM_CXSCREEN);
-                const int sh = GetSystemMetrics(SM_CYSCREEN);
-                const int disp_w = (sw > 0) ? sw : 1280;
-                const int disp_h = (sh > 0) ? sh : 800;
-                // Map exact 4:3 screen proportion (e.g. 1066x800 on 1280x800) into
-                // AMContra's native backbuffer coordinates (e.g. 1600x1080 inside 1920x1080).
+                present_bb_w = bb_w;
+                present_bb_h = bb_h;
+                const int disp_w = host_w;
+                const int disp_h = host_h;
                 int screen_4x3_w = (disp_h * 4) / 3;
                 if (screen_4x3_w > disp_w) screen_4x3_w = disp_w;
                 const int off_x = (disp_w > screen_4x3_w)
                     ? (bb_w * (disp_w - screen_4x3_w)) / (2 * disp_w)
                     : 0;
                 const int target_w = bb_w - 2 * off_x;
+                static int s_present_logs = 0;
+                if (s_present_logs < 5) {
+                    ++s_present_logs;
+                    char pbuf[256];
+                    std::snprintf(pbuf, sizeof(pbuf),
+                        "D3D9 Present #%d: bb=%dx%d disp=%dx%d off_x=%d target_w=%d msaa=%d bezel=%p",
+                        s_present_logs, bb_w, bb_h, disp_w, disp_h, off_x, target_w,
+                        static_cast<int>(desc.MultiSampleType), static_cast<void*>(g_bezel_tex));
+                    shim_log(pbuf);
+                }
 
-                // Capture clean game frame ONLY when EndScene actually ran since the
-                // previous Present(), preventing double-shrinking / doubled bezels on
-                // 90 Hz displays or repeated Present() calls.
                 if (off_x > 0) {
-                    if (!g_copy_surf || g_copy_w != desc.Width || g_copy_h != desc.Height || g_copy_fmt != desc.Format) {
-                        if (g_copy_surf) {
-                            g_copy_surf->Release();
-                            g_copy_surf = nullptr;
+                    if (!g_frame_tex || g_frame_w != desc.Width || g_frame_h != desc.Height || g_frame_fmt != desc.Format) {
+                        if (g_frame_tex) {
+                            g_frame_tex->Release();
+                            g_frame_tex = nullptr;
                         }
-                        if (SUCCEEDED(dev->CreateRenderTarget(
-                                desc.Width, desc.Height, desc.Format,
-                                D3DMULTISAMPLE_NONE, 0, FALSE, &g_copy_surf, nullptr)) && g_copy_surf) {
-                            g_copy_w = desc.Width;
-                            g_copy_h = desc.Height;
-                            g_copy_fmt = desc.Format;
+                        if (SUCCEEDED(dev->CreateTexture(
+                                desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                desc.Format, D3DPOOL_DEFAULT, &g_frame_tex, nullptr)) && g_frame_tex) {
+                            g_frame_w = desc.Width;
+                            g_frame_h = desc.Height;
+                            g_frame_fmt = desc.Format;
                             g_scene_rendered = true;
                         }
                     }
-                    if (g_copy_surf) {
-                        if (g_scene_rendered) {
-                            dev->StretchRect(bb, nullptr, g_copy_surf, nullptr, D3DTEXF_NONE);
+                    if (g_frame_tex && g_scene_rendered) {
+                        IDirect3DSurface9* tex_surf = nullptr;
+                        if (SUCCEEDED(g_frame_tex->GetSurfaceLevel(0, &tex_surf)) && tex_surf) {
+                            dev->StretchRect(bb, nullptr, tex_surf, nullptr, D3DTEXF_NONE);
+                            tex_surf->Release();
                             g_scene_rendered = false;
                         }
-                        RECT dst_4x3{off_x, 0, off_x + target_w, bb_h};
-                        dev->StretchRect(g_copy_surf, nullptr, bb, &dst_4x3, D3DTEXF_LINEAR);
                     }
                 }
                 bb->Release();
 
-                if ((g_bezel_tex && off_x > 0) || overlay_open) {
+                if ((off_x > 0 && g_frame_tex) || (g_bezel_tex && off_x > 0) || overlay_open) {
                     if (!g_state_block) {
                         dev->CreateStateBlock(D3DSBT_ALL, &g_state_block);
                     }
@@ -346,6 +361,30 @@ HRESULT WINAPI hook_Present(
                         dev->SetTexture(3, nullptr);
                         dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
                         dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+
+                        if (off_x > 0 && g_frame_tex) {
+                            const float fh = static_cast<float>(bb_h);
+                            const float fx = static_cast<float>(off_x);
+                            const float rx = static_cast<float>(off_x + target_w);
+                            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                            dev->SetFVF(kFvfTex);
+                            dev->SetTexture(0, g_frame_tex);
+                            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+                            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+                            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
+                            const TexVertex game_quad[4] = {
+                                {fx - 0.5f, -0.5f,     0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                                {rx - 0.5f, -0.5f,     0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                                {fx - 0.5f, fh - 0.5f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                                {rx - 0.5f, fh - 0.5f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                            };
+                            dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, game_quad, sizeof(TexVertex));
+                        }
 
                         // 1. Draw custom 4:3 Contra arcade bezel strips on left & right pillarbox edges.
                         if (g_bezel_tex && off_x > 0) {
@@ -462,17 +501,21 @@ HRESULT WINAPI hook_Present(
             }
         }
     }
-    return g_orig_present(dev, nullptr, nullptr, dst_hwnd, nullptr);
+    const RECT src_all{0, 0, present_bb_w, present_bb_h};
+    const RECT dst_screen{0, 0, host_w, host_h};
+    return g_orig_present(dev, &src_all, &dst_screen, present_hwnd, nullptr);
 }
 
 HRESULT WINAPI hook_CreateDevice(
     IDirect3D9* d3d, UINT adapter, D3DDEVTYPE dev_type, HWND focus_hwnd,
     DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_dev) {
-    // Keep AMContra's native backbuffer resolution (1920x1080) so its internal 2D
-    // sprites/HUD never get clipped, while forcing borderless windowed mode so DXVK
-    // scales the full backbuffer (4:3 center + both bezels + exit overlay) 1:1 into
-    // the 1280x800 Steam Deck window.
+    if (focus_hwnd && IsWindow(focus_hwnd)) {
+        g_device_hwnd = focus_hwnd;
+    }
     if (pp) {
+        if (pp->hDeviceWindow && IsWindow(pp->hDeviceWindow)) {
+            g_device_hwnd = pp->hDeviceWindow;
+        }
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
         pp->SwapEffect = D3DSWAPEFFECT_DISCARD;

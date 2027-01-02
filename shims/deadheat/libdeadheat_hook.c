@@ -444,22 +444,56 @@ DH_API void SDL_GL_SwapBuffers(void) {
     }
 }
 
+/* Suppress shell commands like `su -c 'sh ./data/arping.sh ...'` that otherwise
+   hang on stdin waiting for a root password prompt on SteamOS. */
+DH_API int system(const char* command) {
+    char buf[192];
+    snprintf(buf, sizeof(buf), "Suppressed system('%s')", command ? command : "");
+    dh_log(buf);
+    return 0;
+}
+
+/* Strip unsupported GLX alpha / multisample / accumulation / swap-control attributes
+   so XWayland + Mesa RADV always selects a valid 24/32-bit GLX visual on Steam Deck. */
+DH_API int SDL_GL_SetAttribute(int attr, int value) {
+    typedef int (*SdlGlSetAttrFn)(int, int);
+    static SdlGlSetAttrFn real_fn = NULL;
+    if (!real_fn) {
+        real_fn = (SdlGlSetAttrFn)dlsym(RTLD_NEXT, "SDL_GL_SetAttribute");
+    }
+    /* attr 3 = SDL_GL_ALPHA_SIZE (XWayland root visual has 0 alpha bits),
+       7..14 = ACCUM / STEREO / MULTISAMPLE, >=15 = deprecated/swap-control */
+    if (attr == 3) {
+        value = 0;
+    } else if (attr >= 7) {
+        return 0;
+    }
+    return real_fn ? real_fn(attr, value) : 0;
+}
+
 DH_API void* SDL_SetVideoMode(int width, int height, int bpp, uint32_t flags) {
     typedef void* (*SdlSetVideoModeFn)(int, int, int, uint32_t);
     static SdlSetVideoModeFn real_fn = NULL;
     if (!real_fn) {
         real_fn = (SdlSetVideoModeFn)dlsym(RTLD_NEXT, "SDL_SetVideoMode");
     }
-    /* Force 1280x800 borderless/fullscreen OpenGL window on Steam Deck so
-       4:3 pillarbox + left/right bezels + centered Exit overlay fit 1:1. */
+    if (!real_fn) {
+        return NULL;
+    }
+    /* Force 1280x800 OpenGL surface on Steam Deck; fall back to windowed mode if
+       X11/Desktop Mode rejects an exclusive fullscreen visual/mode switch. */
     g_host_win_w = 1280;
     g_host_win_h = 800;
-    uint32_t new_flags = flags | 0x80000000u /* SDL_FULLSCREEN */;
-    char buf[160];
-    snprintf(buf, sizeof(buf), "SDL_SetVideoMode(%dx%d bpp=%d flags=0x%x -> 1280x800 fullscreen)",
-             width, height, bpp, (unsigned)flags);
+    uint32_t fs_flags = flags | 0x80000000u /* SDL_FULLSCREEN */;
+    void* surf = real_fn(1280, 800, 32, fs_flags);
+    if (!surf) {
+        surf = real_fn(1280, 800, 0, flags & ~0x80000000u);
+    }
+    char buf[192];
+    snprintf(buf, sizeof(buf), "SDL_SetVideoMode(%dx%d bpp=%d flags=0x%x) -> surf=%p",
+             width, height, bpp, (unsigned)flags, surf);
     dh_log(buf);
-    return real_fn ? real_fn(1280, 800, bpp, new_flags) : NULL;
+    return surf;
 }
 
 DH_API void glutSwapBuffers(void) {
