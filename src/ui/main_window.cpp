@@ -65,28 +65,30 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     // Left Sidebar (Teknux Penguin brand + navigation + screenshot slot + 2 actions)
     auto* sidebar = new QFrame(central);
     sidebar->setObjectName("Sidebar");
-    sidebar->setFixedWidth(steam_deck_mode ? 210 : 236);
+    // Keep enough horizontal room in Steam Deck Gaming Mode (1280x800) so the brand
+    // title and all 5 filter labels render completely without scrollbars or clipping.
+    sidebar->setFixedWidth(steam_deck_mode ? 248 : 244);
     auto* side_layout = new QVBoxLayout(sidebar);
-    side_layout->setContentsMargins(14, 16, 14, 14);
-    side_layout->setSpacing(10);
+    side_layout->setContentsMargins(12, 12, 12, 12);
+    side_layout->setSpacing(8);
 
     // Brand header row (icon + title + version)
     auto* brand_row = new QHBoxLayout();
-    brand_row->setSpacing(10);
+    brand_row->setSpacing(8);
 
     auto* logo_label = new QLabel(sidebar);
-    logo_label->setFixedSize(46, 46);
+    logo_label->setFixedSize(44, 44);
     logo_label->setAlignment(Qt::AlignCenter);
     logo_label->setStyleSheet("background: transparent;");
     const QPixmap logo_pix(":/assets/ui/teknux_icon.png");
     if (!logo_pix.isNull()) {
-        logo_label->setPixmap(logo_pix.scaled(46, 46, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        logo_label->setPixmap(logo_pix.scaled(44, 44, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
 
     auto* brand_text_col = new QVBoxLayout();
     brand_text_col->setSpacing(2);
     auto* brand_title = new QLabel("TEKNUX PENGUIN", sidebar);
-    brand_title->setStyleSheet(QString("color: %1; font-size: 14px; font-weight: 800; letter-spacing: 0.5px;")
+    brand_title->setStyleSheet(QString("color: %1; font-size: 13px; font-weight: 800; letter-spacing: 0.4px;")
         .arg(BrandPalette::kTextPrimary));
     auto* brand_sub = new QLabel("v1.2.0", sidebar);
     brand_sub->setStyleSheet(QString("color: %1; font-size: 11px; font-weight: 600;")
@@ -98,6 +100,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     brand_row->addLayout(brand_text_col, 1);
 
     sidebar_nav_ = new QListWidget(sidebar);
+    sidebar_nav_->setObjectName("SidebarNav");
     sidebar_nav_->addItems({
         "All Compatible Games",
         "AMD OK (SteamOS Ready)",
@@ -106,12 +109,19 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         "Light Gun / Shooter"
     });
     sidebar_nav_->setCurrentRow(0);
-    sidebar_nav_->setMaximumHeight(210);
+    // Size navigation list to fit all 5 categories cleanly with zero scrollbars.
+    sidebar_nav_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sidebar_nav_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sidebar_nav_->setTextElideMode(Qt::ElideRight);
+    sidebar_nav_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    const int row_height = std::max(sidebar_nav_->sizeHintForRow(0), 34);
+    sidebar_nav_->setFixedHeight(
+        row_height * sidebar_nav_->count() + sidebar_nav_->frameWidth() * 2 + 12);
 
     // Screenshot preview slot (same UI font as the rest of the launcher)
     screenshot_preview_ = new QLabel("No Screenshot", sidebar);
     screenshot_preview_->setAlignment(Qt::AlignCenter);
-    screenshot_preview_->setFixedSize(steam_deck_mode ? 150 : 164, steam_deck_mode ? 190 : 210);
+    screenshot_preview_->setFixedSize(steam_deck_mode ? 148 : 164, steam_deck_mode ? 178 : 204);
     screenshot_preview_->setStyleSheet(QString(
         "background: %1; border: 1px solid %2; border-radius: 6px; color: %3; font-size: 11px;")
         .arg(BrandPalette::kBackground, BrandPalette::kBorder, BrandPalette::kTextMuted));
@@ -482,8 +492,11 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     req.test_menu = test_menu;
     req.free_play = settings_.free_play;
     req.prefer_direct_wine = true;
-    req.use_gamescope = steam_deck_mode_;
-    req.use_mangohud = steam_deck_mode_;
+    // SteamOS Gaming Mode already runs Teknux Penguin inside a top-level gamescope
+    // session (with FSR, fullscreen scaling, and MangoApp). Spawning a nested
+    // gamescope triggers VkLayer_FROG_gamescope_wsi swapchain hooking errors.
+    req.use_gamescope = false;
+    req.use_mangohud = false;
 
     const auto cmd = runner->build_command(req);
     if (!cmd.error_message.empty() || cmd.program.empty()) {
@@ -528,6 +541,12 @@ void MainWindow::handle_launch(const QString& game_id, bool test_menu) {
     env.remove("PYTHONPATH");
     env.remove("QT_PLUGIN_PATH");
     env.remove("QT_QPA_PLATFORM_PLUGIN_PATH");
+    // Disable SteamOS Gaming Mode's Gamescope WSI Vulkan layer so child games
+    // launched from this AppImage never trip "Creating swapchain for non-Gamescope
+    // swapchain" dialogs under DXVK/Wine or 32-bit Linux OpenGL.
+    env.remove("ENABLE_GAMESCOPE_WSI");
+    env.insert("ENABLE_GAMESCOPE_WSI", "0");
+    env.insert("DISABLE_GAMESCOPE_WSI", "1");
     for (const auto& [k, v] : cmd.environment) {
         env.insert(QString::fromStdString(k), QString::fromStdString(v));
     }

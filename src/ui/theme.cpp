@@ -74,6 +74,14 @@ QString build_application_stylesheet(bool steam_deck_mode) {
             padding: 8px 10px;
             border-radius: 6px;
         }
+        QListWidget#SidebarNav {
+            padding: 4px;
+            font-size: 13px;
+        }
+        QListWidget#SidebarNav::item {
+            padding: 7px 10px;
+            border-radius: 6px;
+        }
         QListWidget::item:selected {
             background-color: %7;
             color: #F2F6FA;

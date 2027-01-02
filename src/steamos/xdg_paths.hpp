@@ -12,6 +12,9 @@ public:
     [[nodiscard]] static std::filesystem::path config_dir();
     [[nodiscard]] static std::filesystem::path cache_dir();
 
+    /// Returns true when running inside an active Gamescope / SteamOS Gaming Mode compositor.
+    [[nodiscard]] static bool is_inside_gamescope();
+
     /// Returns true when running inside Steam Deck Gaming Mode or gamescope.
     [[nodiscard]] static bool is_steam_deck_mode();
 };

@@ -2,6 +2,7 @@
 
 #include "backend/wine_locator.hpp"
 #include "core/profile_filter.hpp"
+#include "steamos/xdg_paths.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -10,8 +11,19 @@ namespace parrotlichii::backend {
 
 namespace {
 
+/// Disables SteamOS's Gamescope Vulkan WSI implicit layer so child Proton/DXVK
+/// and native Linux OpenGL/Vulkan processes never hit the
+/// "CreateSwapchainKHR: Creating swapchain for non-Gamescope swapchain" error
+/// when launched from Teknux Penguin inside Steam Deck Gaming Mode.
+void disable_gamescope_wsi_layer(LaunchCommand& cmd) {
+    cmd.environment.emplace_back("ENABLE_GAMESCOPE_WSI", "0");
+    cmd.environment.emplace_back("DISABLE_GAMESCOPE_WSI", "1");
+}
+
 LaunchCommand wrap_with_gamescope(LaunchCommand inner, const LaunchRequest& req) {
-    if (!req.use_gamescope || inner.program.empty()) {
+    // Never spawn a nested gamescope when already running inside SteamOS Gaming
+    // Mode's top-level gamescope session; nesting breaks Vulkan WSI hooking.
+    if (!req.use_gamescope || inner.program.empty() || steamos::XdgPaths::is_inside_gamescope()) {
         return inner;
     }
 
@@ -234,6 +246,7 @@ public:
         } else {
             cmd.environment.emplace_back("WINEDLLOVERRIDES", "libacio=n,b");
         }
+        disable_gamescope_wsi_layer(cmd);
         cmd.environment.emplace_back("TEKNUX_FREEPLAY", request.free_play ? "1" : "0");
         cmd.environment.emplace_back("TEKNUX_HOST_EXIT_DIALOG", "1");
         cmd.arguments.push_back(request.game.detected_executable_path);
@@ -289,7 +302,10 @@ public:
 
             // Pass 32-bit LD_LIBRARY_PATH / LD_PRELOAD strictly to the child `abc`
             // process via `env` so `gamescope` itself never inherits 32-bit libraries.
-            if (request.use_gamescope) {
+            // Never nest gamescope when already inside SteamOS Gaming Mode.
+            const bool should_wrap_gamescope =
+                request.use_gamescope && !steamos::XdgPaths::is_inside_gamescope();
+            if (should_wrap_gamescope) {
                 cmd.program = "gamescope";
                 cmd.runner_name += " + gamescope";
                 cmd.arguments.push_back("-W");
@@ -307,6 +323,9 @@ public:
                 cmd.program = "env";
             }
 
+            disable_gamescope_wsi_layer(cmd);
+            cmd.arguments.push_back("ENABLE_GAMESCOPE_WSI=0");
+            cmd.arguments.push_back("DISABLE_GAMESCOPE_WSI=1");
             cmd.arguments.push_back("LIBGL_DRIVERS_PATH=/usr/lib32/dri");
             cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
             // Bare filename avoids ld.so splitting on spaces inside game folder names.
@@ -321,6 +340,7 @@ public:
             return cmd;
         }
 
+        disable_gamescope_wsi_layer(cmd);
         cmd.program = request.game.detected_executable_path;
         if (request.test_menu && !request.game.test_menu_parameter.empty()) {
             cmd.arguments.push_back(request.game.test_menu_parameter);

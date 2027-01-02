@@ -69,10 +69,43 @@ int main(int argc, char* argv[]) {
     req.use_gamescope = true;
     req.use_mangohud = true;
     req.test_menu = true;
+    unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    unsetenv("XDG_CURRENT_DESKTOP");
+    unsetenv("SteamGamepadUI");
     const auto cmd = runner->build_command(req);
     assert(cmd.program == "gamescope");
     assert(cmd.error_message.empty());
     assert(cmd.arguments.size() >= 6);
+
+    // 3b. Never nest gamescope when already inside SteamOS Gaming Mode, and
+    // always disable VkLayer_FROG_gamescope_wsi for child game processes.
+    {
+        setenv("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0", 1);
+        const auto gaming_mode_cmd = runner->build_command(req);
+        assert(gaming_mode_cmd.program != "gamescope");
+        assert(gaming_mode_cmd.program == "/games/2spicy/elf/apacheM_HD.elf");
+
+        bool has_enable_wsi_zero = false;
+        bool has_disable_wsi_one = false;
+        for (const auto& [k, v] : gaming_mode_cmd.environment) {
+            if (k == "ENABLE_GAMESCOPE_WSI" && v == "0") has_enable_wsi_zero = true;
+            if (k == "DISABLE_GAMESCOPE_WSI" && v == "1") has_disable_wsi_one = true;
+        }
+        assert(has_enable_wsi_zero);
+        assert(has_disable_wsi_one);
+
+        // Lindbergh (After Burner Climax) must also skip nested gamescope in Gaming Mode.
+        auto lindbergh_runner = backend::RunnerFactory::create_for_emulator("Lindbergh");
+        backend::LaunchRequest abc_req = req;
+        abc_req.game.id = "abcELF2";
+        abc_req.game.emulator_type = "Lindbergh";
+        abc_req.game.detected_executable_path = "/games/abc/abc";
+        abc_req.game.detected_root_dir = "/games/abc";
+        const auto abc_cmd = lindbergh_runner->build_command(abc_req);
+        assert(abc_cmd.program == "env");
+
+        unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    }
 
     // 4. LibraryCache round-trip test
     {

@@ -184,7 +184,9 @@ ShortcutWriteResult SteamShortcutWriter::add_game_shortcut(
     if (!existing.empty() && existing.back() == kVdfEnd) existing.pop_back();
 
     const size_t next_index = count_existing_entries(existing);
-    const std::string launch_opts = "--tp-root \"" + tp_root + "\" --game " + game.id + " --gamescope";
+    // SteamOS Gaming Mode already wraps Non-Steam shortcuts in gamescope;
+    // omit --gamescope to avoid nested gamescope Vulkan WSI swapchain errors.
+    const std::string launch_opts = "--tp-root \"" + tp_root + "\" --game " + game.id;
     const uint32_t app_id = compute_shortcut_app_id(launcher_exe + game.id);
 
     const auto entry_bytes = encode_shortcut_entry(

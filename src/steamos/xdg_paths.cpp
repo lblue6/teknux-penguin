@@ -31,13 +31,28 @@ std::filesystem::path XdgPaths::cache_dir() {
     return env_or_home("XDG_CACHE_HOME", ".cache");
 }
 
+bool XdgPaths::is_inside_gamescope() {
+    if (const char* gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        gamescope != nullptr && gamescope[0] != '\0') {
+        return true;
+    }
+    if (const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
+        desktop != nullptr && std::string(desktop) == "gamescope") {
+        return true;
+    }
+    if (const char* gamepad_ui = std::getenv("SteamGamepadUI");
+        gamepad_ui != nullptr && std::string(gamepad_ui) == "1") {
+        return true;
+    }
+    return false;
+}
+
 bool XdgPaths::is_steam_deck_mode() {
     const char* deck = std::getenv("SteamDeck");
     if (deck != nullptr && std::string(deck) == "1") {
         return true;
     }
-    const char* gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
-    return gamescope != nullptr && gamescope[0] != '\0';
+    return is_inside_gamescope();
 }
 
 } // namespace parrotlichii::steamos
