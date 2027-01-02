@@ -1,4 +1,5 @@
 #include "core/app_settings.hpp"
+#include "steamos/steam_shortcut_writer.hpp"
 #include "steamos/xdg_paths.hpp"
 #include "ui/main_window.hpp"
 #include "ui/theme.hpp"
@@ -83,6 +84,10 @@ int main(int argc, char* argv[]) {
 
     const bool deck_mode = parrotlichii::steamos::XdgPaths::is_steam_deck_mode();
     app.setStyleSheet(parrotlichii::ui::build_application_stylesheet(deck_mode));
+
+    // Automatically install Steam Deck Gaming Mode artwork (Capsule, Wide Capsule,
+    // Hero, Logo, Icon) into Steam's userdata/*/config/grid/ for Teknux Penguin.
+    parrotlichii::steamos::SteamShortcutWriter::install_launcher_artwork();
 
     // Show branded Teknux Penguin splash screen (PNG is built directly into Qt6Gui,
     // avoiding missing JPEG imageformat plugins inside AppImages on SteamOS).

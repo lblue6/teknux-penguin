@@ -62,13 +62,15 @@ using Direct3DCreate9Fn = IDirect3D9*(WINAPI*)(UINT);
 using CreateDeviceFn = HRESULT(WINAPI*)(
     IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
 using ResetFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using EndSceneFn = HRESULT(WINAPI*)(IDirect3DDevice9*);
 using PresentFn = HRESULT(WINAPI*)(
     IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 
-Direct3DCreate9Fn    g_orig_d3d_create9   = nullptr;
-CreateDeviceFn       g_orig_create_device = nullptr;
-ResetFn              g_orig_reset         = nullptr;
-PresentFn            g_orig_present       = nullptr;
+Direct3DCreate9Fn     g_orig_d3d_create9   = nullptr;
+CreateDeviceFn        g_orig_create_device = nullptr;
+ResetFn               g_orig_reset         = nullptr;
+EndSceneFn            g_orig_end_scene     = nullptr;
+PresentFn             g_orig_present       = nullptr;
 IDirect3DTexture9*    g_bezel_tex          = nullptr;
 IDirect3DSurface9*    g_copy_surf          = nullptr;
 UINT                  g_copy_w             = 0;
@@ -78,6 +80,8 @@ IDirect3DStateBlock9* g_state_block        = nullptr;
 bool                  g_bezel_load_tried   = false;
 bool                  g_device_hooked      = false;
 bool                  g_d3d9_hooked        = false;
+bool                  g_scene_rendered     = false;
+bool                  g_in_overlay_scene   = false;
 
 bool patch_vtable_slot(void* com_obj, size_t index, void* replacement, void** out_orig) {
     if (!com_obj) {
@@ -208,6 +212,13 @@ void append_text_in_box(
     append_text(verts, str, bx + (bw - tw) * 0.5f, by + (bh - th) * 0.5f, ps, color);
 }
 
+HRESULT WINAPI hook_EndScene(IDirect3DDevice9* dev) {
+    if (!g_in_overlay_scene) {
+        g_scene_rendered = true;
+    }
+    return g_orig_end_scene(dev);
+}
+
 HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     if (g_state_block) {
         g_state_block->Release();
@@ -220,20 +231,43 @@ HRESULT WINAPI hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
         g_copy_h = 0;
         g_copy_fmt = D3DFMT_UNKNOWN;
     }
-    if (pp && !pp->Windowed) {
+    g_scene_rendered = false;
+    if (pp) {
+        const int sw = GetSystemMetrics(SM_CXSCREEN);
+        const int sh = GetSystemMetrics(SM_CYSCREEN);
+        const UINT target_w = static_cast<UINT>((sw > 0) ? sw : 1280);
+        const UINT target_h = static_cast<UINT>((sh > 0) ? sh : 800);
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
+        pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp->BackBufferWidth = target_w;
+        pp->BackBufferHeight = target_h;
     }
     return g_orig_reset(dev, pp);
 }
 
 HRESULT WINAPI hook_Present(
     IDirect3DDevice9* dev,
-    const RECT* src_rect, const RECT* dst_rect,
-    HWND dst_hwnd, const RGNDATA* dirty_rgn) {
+    const RECT* /*src_rect*/, const RECT* /*dst_rect*/,
+    HWND dst_hwnd, const RGNDATA* /*dirty_rgn*/) {
     if (dev) {
         load_bezel_texture_if_needed(dev);
         const bool overlay_open = (InterlockedCompareExchange(&g_exit_dialog_open, 1, 1) != 0);
+
+        // Enforce exact host display client rect on AMContra's main window so
+        // DXVK never crops the right bezel or bottom of the exit dialog.
+        if (g_main_hwnd && IsWindow(g_main_hwnd)) {
+            RECT rc{};
+            const int sw = GetSystemMetrics(SM_CXSCREEN);
+            const int sh = GetSystemMetrics(SM_CYSCREEN);
+            const int target_w = (sw > 0) ? sw : 1280;
+            const int target_h = (sh > 0) ? sh : 800;
+            if (GetClientRect(g_main_hwnd, &rc) &&
+                ((rc.right - rc.left) != target_w || (rc.bottom - rc.top) != target_h)) {
+                SetWindowPos(g_main_hwnd, HWND_TOP, 0, 0, target_w, target_h,
+                             SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
 
         if (g_bezel_tex || overlay_open) {
             IDirect3DSurface9* bb = nullptr;
@@ -246,8 +280,9 @@ HRESULT WINAPI hook_Present(
                 const int target_w = (bb_h * 4) / 3;
                 const int off_x = (bb_w > target_w) ? (bb_w - target_w) / 2 : 0;
 
-                // Scale Contra's full-width render cleanly into the centered 4:3 region
-                // via GPU StretchRect so the side bezel strips never clip gameplay or HUD.
+                // Capture clean game frame ONLY when EndScene actually ran since the
+                // previous Present(), preventing double-shrinking / doubled bezels on
+                // 90 Hz displays or repeated Present() calls.
                 if (off_x > 0) {
                     if (!g_copy_surf || g_copy_w != desc.Width || g_copy_h != desc.Height || g_copy_fmt != desc.Format) {
                         if (g_copy_surf) {
@@ -260,13 +295,16 @@ HRESULT WINAPI hook_Present(
                             g_copy_w = desc.Width;
                             g_copy_h = desc.Height;
                             g_copy_fmt = desc.Format;
+                            g_scene_rendered = true;
                         }
                     }
                     if (g_copy_surf) {
-                        if (SUCCEEDED(dev->StretchRect(bb, nullptr, g_copy_surf, nullptr, D3DTEXF_NONE))) {
-                            RECT dst_4x3{off_x, 0, off_x + target_w, bb_h};
-                            dev->StretchRect(g_copy_surf, nullptr, bb, &dst_4x3, D3DTEXF_LINEAR);
+                        if (g_scene_rendered) {
+                            dev->StretchRect(bb, nullptr, g_copy_surf, nullptr, D3DTEXF_NONE);
+                            g_scene_rendered = false;
                         }
+                        RECT dst_4x3{off_x, 0, off_x + target_w, bb_h};
+                        dev->StretchRect(g_copy_surf, nullptr, bb, &dst_4x3, D3DTEXF_LINEAR);
                     }
                 }
                 bb->Release();
@@ -279,6 +317,7 @@ HRESULT WINAPI hook_Present(
                         g_state_block->Capture();
                     }
 
+                    g_in_overlay_scene = true;
                     if (SUCCEEDED(dev->BeginScene())) {
                         D3DVIEWPORT9 vp{0, 0, desc.Width, desc.Height, 0.0f, 1.0f};
                         dev->SetViewport(&vp);
@@ -407,6 +446,7 @@ HRESULT WINAPI hook_Present(
 
                         dev->EndScene();
                     }
+                    g_in_overlay_scene = false;
 
                     if (g_state_block) {
                         g_state_block->Apply();
@@ -415,24 +455,31 @@ HRESULT WINAPI hook_Present(
             }
         }
     }
-    return g_orig_present(dev, src_rect, dst_rect, dst_hwnd, dirty_rgn);
+    return g_orig_present(dev, nullptr, nullptr, dst_hwnd, nullptr);
 }
 
 HRESULT WINAPI hook_CreateDevice(
     IDirect3D9* d3d, UINT adapter, D3DDEVTYPE dev_type, HWND focus_hwnd,
     DWORD behavior_flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out_dev) {
-    // Force borderless windowed presentation so DXVK scales AMContra's full
-    // backbuffer (both 4:3 bezels + centered exit overlay) cleanly to the
-    // clamped 1280x800 Steam Deck window without cropping the right/bottom edges.
-    if (pp && !pp->Windowed) {
+    // Force exact host-display borderless windowed presentation (e.g. 1280x800
+    // on Steam Deck) so both 4:3 bezels and the centered exit overlay fit 1:1.
+    if (pp) {
+        const int sw = GetSystemMetrics(SM_CXSCREEN);
+        const int sh = GetSystemMetrics(SM_CYSCREEN);
+        const UINT target_w = static_cast<UINT>((sw > 0) ? sw : 1280);
+        const UINT target_h = static_cast<UINT>((sh > 0) ? sh : 800);
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
+        pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
+        pp->BackBufferWidth = target_w;
+        pp->BackBufferHeight = target_h;
     }
     const HRESULT hr = g_orig_create_device(d3d, adapter, dev_type, focus_hwnd, behavior_flags, pp, out_dev);
     if (SUCCEEDED(hr) && out_dev && *out_dev && !g_device_hooked) {
         g_device_hooked = true;
         patch_vtable_slot(*out_dev, 16, reinterpret_cast<void*>(&hook_Reset), reinterpret_cast<void**>(&g_orig_reset));
         patch_vtable_slot(*out_dev, 17, reinterpret_cast<void*>(&hook_Present), reinterpret_cast<void**>(&g_orig_present));
+        patch_vtable_slot(*out_dev, 42, reinterpret_cast<void*>(&hook_EndScene), reinterpret_cast<void**>(&g_orig_end_scene));
     }
     return hr;
 }
@@ -1145,8 +1192,8 @@ void poll_inputs() {
             if (now_ms - s_overlay_opened_ms >= 200) {
                 if ((btn_edge & kPadA) || enter_edge) {
                     if (InterlockedCompareExchange(&g_exit_overlay_selected, 0, 0) == 0) {
-                        shim_log("User confirmed Exit Game from D3D9 overlay");
-                        ExitProcess(0);
+                        shim_log("User confirmed Exit Game from D3D9 overlay -> terminating cleanly");
+                        TerminateProcess(GetCurrentProcess(), 0);
                     } else {
                         InterlockedExchange(&g_exit_dialog_open, 0);
                     }

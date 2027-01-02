@@ -42,6 +42,16 @@ public:
         const std::string& launcher_exe,
         const std::string& tp_root,
         const std::string& icon_path = "");
+
+    /// Extracts Steam Non-Steam appids from shortcuts.vdf whose AppName or Exe
+    /// matches Teknux Penguin / ParrotLichii (case-insensitive).
+    [[nodiscard]] static std::vector<uint32_t> find_launcher_shortcut_app_ids(
+        const std::filesystem::path& vdf_path);
+
+    /// Installs bundled Steam Deck artwork (Capsule, Wide Capsule, Hero, Logo, Icon)
+    /// into Steam's userdata/*/config/grid/ folder for any Teknux Penguin Non-Steam
+    /// shortcut found in shortcuts.vdf. Returns the number of grid files installed.
+    static size_t install_launcher_artwork(const std::filesystem::path& art_dir_override = {});
 };
 
 } // namespace parrotlichii::steamos

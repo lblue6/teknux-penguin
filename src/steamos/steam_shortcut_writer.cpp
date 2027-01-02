@@ -229,4 +229,218 @@ ShortcutWriteResult SteamShortcutWriter::add_game_shortcut(
     return result;
 }
 
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - ('A' - 'a'));
+        }
+    }
+    return s;
+}
+
+bool read_cstring(const std::vector<uint8_t>& buf, size_t& pos, std::string& out) {
+    out.clear();
+    while (pos < buf.size()) {
+        const uint8_t b = buf[pos++];
+        if (b == 0x00) {
+            return true;
+        }
+        out.push_back(static_cast<char>(b));
+    }
+    return false;
+}
+
+void skip_vdf_map(const std::vector<uint8_t>& buf, size_t& pos) {
+    while (pos < buf.size()) {
+        const uint8_t type = buf[pos++];
+        if (type == kVdfEnd) {
+            return;
+        }
+        std::string key;
+        if (!read_cstring(buf, pos, key)) {
+            return;
+        }
+        if (type == kVdfMapStart) {
+            skip_vdf_map(buf, pos);
+        } else if (type == kVdfString) {
+            std::string val;
+            if (!read_cstring(buf, pos, val)) {
+                return;
+            }
+        } else if (type == kVdfInt32) {
+            if (pos + 4 > buf.size()) {
+                pos = buf.size();
+                return;
+            }
+            pos += 4;
+        } else {
+            pos = buf.size();
+            return;
+        }
+    }
+}
+
+std::filesystem::path locate_bundled_steam_art_dir(const std::filesystem::path& override_dir) {
+    std::error_code ec;
+    if (!override_dir.empty() && std::filesystem::is_directory(override_dir, ec)) {
+        return override_dir;
+    }
+    std::vector<std::filesystem::path> candidates;
+    if (const char* appdir = std::getenv("APPDIR"); appdir && appdir[0] != '\0') {
+        candidates.push_back(std::filesystem::path(appdir) / "usr/share/teknux-penguin/steam_art");
+    }
+    candidates.emplace_back("assets/steam_art");
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_directory(c, ec)) {
+            return c;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::vector<uint32_t> SteamShortcutWriter::find_launcher_shortcut_app_ids(
+    const std::filesystem::path& vdf_path) {
+    std::vector<uint32_t> matches;
+    std::ifstream in(vdf_path, std::ios::binary);
+    if (!in.is_open()) {
+        return matches;
+    }
+    const std::vector<uint8_t> buf(
+        (std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>());
+
+    size_t pos = 0;
+    if (pos >= buf.size() || buf[pos++] != kVdfMapStart) {
+        return matches;
+    }
+    std::string root_key;
+    if (!read_cstring(buf, pos, root_key)) {
+        return matches;
+    }
+
+    while (pos < buf.size()) {
+        const uint8_t entry_type = buf[pos++];
+        if (entry_type == kVdfEnd) {
+            break;
+        }
+        std::string entry_key;
+        if (!read_cstring(buf, pos, entry_key)) {
+            break;
+        }
+        if (entry_type != kVdfMapStart) {
+            break;
+        }
+
+        bool has_appid = false;
+        uint32_t app_id = 0;
+        std::string app_name;
+        std::string exe_path;
+
+        while (pos < buf.size()) {
+            const uint8_t ftype = buf[pos++];
+            if (ftype == kVdfEnd) {
+                break;
+            }
+            std::string fkey;
+            if (!read_cstring(buf, pos, fkey)) {
+                pos = buf.size();
+                break;
+            }
+            const std::string lkey = to_lower_ascii(fkey);
+            if (ftype == kVdfMapStart) {
+                skip_vdf_map(buf, pos);
+            } else if (ftype == kVdfString) {
+                std::string fval;
+                if (!read_cstring(buf, pos, fval)) {
+                    pos = buf.size();
+                    break;
+                }
+                if (lkey == "appname") {
+                    app_name = fval;
+                } else if (lkey == "exe") {
+                    exe_path = fval;
+                }
+            } else if (ftype == kVdfInt32) {
+                if (pos + 4 > buf.size()) {
+                    pos = buf.size();
+                    break;
+                }
+                const uint32_t val =
+                    static_cast<uint32_t>(buf[pos]) |
+                    (static_cast<uint32_t>(buf[pos + 1]) << 8) |
+                    (static_cast<uint32_t>(buf[pos + 2]) << 16) |
+                    (static_cast<uint32_t>(buf[pos + 3]) << 24);
+                pos += 4;
+                if (lkey == "appid") {
+                    app_id = val;
+                    has_appid = true;
+                }
+            } else {
+                pos = buf.size();
+                break;
+            }
+        }
+
+        const std::string hay = to_lower_ascii(app_name + " " + exe_path);
+        const bool is_teknux =
+            (hay.find("teknux") != std::string::npos) ||
+            (hay.find("parrotlichii") != std::string::npos);
+        if (is_teknux) {
+            if (!has_appid) {
+                app_id = compute_shortcut_app_id(exe_path + app_name);
+            }
+            matches.push_back(app_id);
+        }
+    }
+    return matches;
+}
+
+size_t SteamShortcutWriter::install_launcher_artwork(const std::filesystem::path& art_dir_override) {
+    const auto art_dir = locate_bundled_steam_art_dir(art_dir_override);
+    if (art_dir.empty()) {
+        return 0;
+    }
+
+    const std::vector<std::pair<std::string, std::string>> art_mappings = {
+        {"capsule.png",      "p.png"},
+        {"wide_capsule.png", ".png"},
+        {"hero.png",         "_hero.png"},
+        {"logo.png",         "_logo.png"},
+        {"icon.png",         "_icon.png"},
+    };
+
+    size_t installed = 0;
+    std::error_code ec;
+    for (const auto& vdf_path : find_shortcuts_vdf_paths()) {
+        if (!std::filesystem::is_regular_file(vdf_path, ec)) {
+            continue;
+        }
+        const auto app_ids = find_launcher_shortcut_app_ids(vdf_path);
+        if (app_ids.empty()) {
+            continue;
+        }
+        const auto grid_dir = vdf_path.parent_path() / "grid";
+        std::filesystem::create_directories(grid_dir, ec);
+        for (const uint32_t app_id : app_ids) {
+            const std::string id_str = std::to_string(app_id);
+            for (const auto& [src_name, dst_suffix] : art_mappings) {
+                const auto src = art_dir / src_name;
+                if (!std::filesystem::is_regular_file(src, ec)) {
+                    continue;
+                }
+                const auto dst = grid_dir / (id_str + dst_suffix);
+                if (std::filesystem::copy_file(
+                        src, dst, std::filesystem::copy_options::overwrite_existing, ec)) {
+                    ++installed;
+                }
+            }
+        }
+    }
+    return installed;
+}
+
 } // namespace parrotlichii::steamos

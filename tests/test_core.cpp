@@ -130,13 +130,17 @@ int main(int argc, char* argv[]) {
         assert(reloaded_games[0].is_installed);
         assert(reloaded_games[0].detected_executable_path == fake_exe.string());
 
-        // 5. Steam shortcuts.vdf binary writer test
+        // 5. Steam shortcuts.vdf binary writer + launcher appid discovery test
         const auto vdf_file = tmp_dir / "shortcuts.vdf";
         const auto res = steamos::SteamShortcutWriter::add_game_shortcut(
             vdf_file, reloaded_games[0], "/opt/TeknuxPenguin.AppImage", "/opt/teknoparrot");
         assert(res.ok);
         assert(std::filesystem::exists(vdf_file));
         assert(std::filesystem::file_size(vdf_file) > 80);
+
+        const auto launcher_ids = steamos::SteamShortcutWriter::find_launcher_shortcut_app_ids(vdf_file);
+        assert(launcher_ids.size() == 1);
+        assert((launcher_ids[0] & 0x80000000u) != 0u);
 
         std::filesystem::remove_all(tmp_dir);
     }

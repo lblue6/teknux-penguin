@@ -79,6 +79,8 @@ jobs:
           cp shims/lindbergh/build/libsegaapi.so AppDir/usr/share/teknux-penguin/shims/lindbergh/libsegaapi.so
           cp shims/lindbergh/build/liblindbergh_hook.so AppDir/usr/share/teknux-penguin/shims/lindbergh/liblindbergh_hook.so
           cp assets/bezels/afterburner_bezel.bmp AppDir/usr/share/teknux-penguin/shims/lindbergh/bezel.bmp
+          mkdir -p AppDir/usr/share/teknux-penguin/steam_art
+          cp assets/steam_art/*.png AppDir/usr/share/teknux-penguin/steam_art/
           cp assets/icons/teknux_penguin.png parrotlichii.png
           wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget -q -O linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
