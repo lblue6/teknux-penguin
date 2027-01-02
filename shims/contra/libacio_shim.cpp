@@ -329,8 +329,6 @@ HRESULT WINAPI hook_Present(
                         }
                     }
                 }
-                bb->Release();
-
                 if ((off_x > 0 && g_frame_tex) || (g_bezel_tex && off_x > 0) || overlay_open) {
                     if (!g_state_block) {
                         dev->CreateStateBlock(D3DSBT_ALL, &g_state_block);
@@ -338,6 +336,17 @@ HRESULT WINAPI hook_Present(
                     if (g_state_block) {
                         g_state_block->Capture();
                     }
+
+                    // AMContra.exe leaves its persistent 1024x768 offscreen render target
+                    // bound in RenderTarget(0) when calling Present(). Explicitly bind the
+                    // swapchain backbuffer (bb) before composing the 4:3 frame, side bezels,
+                    // and L1+R1 Pause/Exit overlay, then restore prev_rt/prev_ds afterwards.
+                    IDirect3DSurface9* prev_rt = nullptr;
+                    IDirect3DSurface9* prev_ds = nullptr;
+                    dev->GetRenderTarget(0, &prev_rt);
+                    dev->GetDepthStencilSurface(&prev_ds);
+                    dev->SetRenderTarget(0, bb);
+                    dev->SetDepthStencilSurface(nullptr);
 
                     g_in_overlay_scene = true;
                     if (SUCCEEDED(dev->BeginScene())) {
@@ -497,7 +506,16 @@ HRESULT WINAPI hook_Present(
                     if (g_state_block) {
                         g_state_block->Apply();
                     }
+                    if (prev_rt) {
+                        dev->SetRenderTarget(0, prev_rt);
+                        prev_rt->Release();
+                    }
+                    dev->SetDepthStencilSurface(prev_ds);
+                    if (prev_ds) {
+                        prev_ds->Release();
+                    }
                 }
+                bb->Release();
             }
         }
     }

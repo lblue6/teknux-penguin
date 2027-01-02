@@ -58,7 +58,7 @@ jobs:
       - name: "Build clean-room Namco ES1 32-bit shim (Dead Heat)"
         run: |
           mkdir -p shims/deadheat/build
-          gcc -m32 -shared -fPIC -O2 -Wall -Wextra \
+          gcc -m32 -mstackrealign -shared -fPIC -O2 -Wall -Wextra \
             shims/deadheat/libdeadheat_hook.c \
             -o shims/deadheat/build/libdeadheat_hook.so \
             -ldl -lpthread

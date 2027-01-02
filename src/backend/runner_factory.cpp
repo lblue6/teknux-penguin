@@ -462,23 +462,40 @@ public:
                     return false;
                 };
 
-                // Prefer Valve's SteamLinuxRuntime_4 32-bit libstdc++.so.6.0.33+: it satisfies
-                // Mesa 26+'s GLIBCXX_3.4.29 requirement while remaining 4-byte-stack-safe for
-                // 2010 Namco ES1 binaries (preventing SIGSEGV on `movaps` in /usr/lib32/libstdc++).
+                // Prefer Valve's SteamLinuxRuntime_4 32-bit libstdc++.so.6.0.33+ and libgcc_s.so.1:
+                // they satisfy Mesa 26+'s GLIBCXX_3.4.29 requirement while remaining 4-byte-stack-safe
+                // for 2010 Namco ES1 binaries (preventing SIGSEGV on `movaps` in /usr/lib32/libstdc++
+                // and inside `_Unwind_ForcedUnwind` during `clFiber::Yield` -> `pthread_exit`).
                 bool linked_stdc = false;
+                bool linked_gcc_s = false;
                 if (std::filesystem::is_directory(srt4_root, cfg_ec)) {
                     for (const auto& entry : std::filesystem::recursive_directory_iterator(
                              srt4_root, std::filesystem::directory_options::skip_permission_denied, cfg_ec)) {
                         const auto fname = entry.path().filename().string();
-                        if (fname.rfind("libstdc++.so.6.0.", 0) == 0 &&
-                            entry.path().string().find("i386-linux-gnu") != std::string::npos) {
+                        const auto fpath = entry.path().string();
+                        if (fpath.find("i386-linux-gnu") == std::string::npos) {
+                            continue;
+                        }
+                        if (!linked_stdc && fname.rfind("libstdc++.so.6.0.", 0) == 0) {
                             linked_stdc = link_if_exists(entry.path(), "libstdc++.so.6");
-                            if (linked_stdc) break;
+                        }
+                        if (!linked_gcc_s && fname == "libgcc_s.so.1") {
+                            linked_gcc_s = link_if_exists(entry.path(), "libgcc_s.so.1");
+                        }
+                        if (linked_stdc && linked_gcc_s) {
+                            break;
                         }
                     }
                 }
                 if (!linked_stdc) {
                     link_if_exists(slr_i386 / "libstdc++.so.6", "libstdc++.so.6");
+                }
+                if (!linked_gcc_s) {
+                    const std::filesystem::path slr_root_i386 =
+                        home_dir / ".local/share/Steam/steamapps/common/SteamLinuxRuntime/steam-runtime/lib/i386-linux-gnu";
+                    if (!link_if_exists(slr_root_i386 / "libgcc_s.so.1", "libgcc_s.so.1")) {
+                        link_if_exists(slr_i386 / "libgcc_s.so.1", "libgcc_s.so.1");
+                    }
                 }
 
                 link_if_exists(slr_i386 / "libasound.so.2", "libasound.so.2");
@@ -568,6 +585,7 @@ public:
             }
             cmd.arguments.push_back("ENABLE_GAMESCOPE_WSI=0");
             cmd.arguments.push_back("DISABLE_GAMESCOPE_WSI=1");
+            cmd.arguments.push_back("SDL12COMPAT_OPENGL_SCALING=0");
             // Namco ES1 GLSL shaders use `0.0f` float suffixes without `#version 120`.
             cmd.arguments.push_back("force_glsl_version=120");
             cmd.arguments.push_back("allow_glsl_extension_directive_midshader=true");
@@ -627,6 +645,7 @@ public:
             disable_gamescope_wsi_layer(cmd);
             cmd.arguments.push_back("ENABLE_GAMESCOPE_WSI=0");
             cmd.arguments.push_back("DISABLE_GAMESCOPE_WSI=1");
+            cmd.arguments.push_back("SDL12COMPAT_OPENGL_SCALING=0");
             cmd.arguments.push_back("LIBGL_DRIVERS_PATH=/usr/lib32/dri");
             cmd.arguments.push_back("LD_LIBRARY_PATH=" + lib32);
             // Bare filename avoids ld.so splitting on spaces inside game folder names.

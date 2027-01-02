@@ -398,25 +398,33 @@ static void draw_bezel_and_exit_overlay(void) {
     g_in_overlay = 0;
 }
 
-/* Clamp fullscreen 16:9 / 16:10 game viewports cleanly into the centered 4:3 region. */
+/* Clamp default-framebuffer (FBO 0) fullscreen viewports cleanly into the centered
+   4:3 region on 1280x800 without altering internal offscreen 1360x768 FBO passes. */
 DH_API void glViewport(int x, int y, int w, int h) {
+    typedef void (*GlGetIntegervFn)(uint32_t, int*);
+    static GlGetIntegervFn fn_get_iv = NULL;
     if (!g_real_glViewport) {
         g_real_glViewport = (GlViewportFn)dlsym(RTLD_NEXT, "glViewport");
+    }
+    if (!fn_get_iv) {
+        fn_get_iv = (GlGetIntegervFn)dlsym(RTLD_NEXT, "glGetIntegerv");
     }
     if (!g_real_glViewport) {
         return;
     }
     if (!g_in_overlay && x == 0 && y == 0 && w >= 640 && h >= 480) {
-        if (w > g_host_win_w || (w == 1280 && h == 800)) {
-            g_host_win_w = w;
-            g_host_win_h = h;
+        int cur_fbo = 0;
+        if (fn_get_iv) {
+            fn_get_iv(0x8CA6u /* GL_DRAW_FRAMEBUFFER_BINDING */, &cur_fbo);
         }
-        int target_w = (g_host_win_h * 4) / 3;
-        if (target_w > g_host_win_w) target_w = g_host_win_w;
-        int off_x = (g_host_win_w - target_w) / 2;
-        if (off_x > 0 && w >= target_w) {
-            g_real_glViewport(off_x, 0, target_w, g_host_win_h);
-            return;
+        if (cur_fbo == 0) {
+            int target_w = (g_host_win_h * 4) / 3;
+            if (target_w > g_host_win_w) target_w = g_host_win_w;
+            int off_x = (g_host_win_w - target_w) / 2;
+            if (off_x > 0) {
+                g_real_glViewport(off_x, 0, target_w, g_host_win_h);
+                return;
+            }
         }
     }
     g_real_glViewport(x, y, w, h);
@@ -631,15 +639,71 @@ static int dh_hasp_decrypt(int handle, unsigned char* buffer, int length) {
     return 0;
 }
 
-static int dh_get_pcbid(int obj) {
-    (void)obj;
+static int dh_get_total_machine(int obj);
+static void dh_set_total_machine(void* self, int n);
+
+static int dh_get_pcbid(void* self) {
+    /* clNet PCB IDs are 0-indexed internally (0 = PCB ID:1 .. 3 = PCB ID:4).
+       Also ensure clNet::clPimpl->m_totalMachine (offset 0x3B) defaults to 1. */
+    dh_set_total_machine(self, 1);
     const char* env_id = getenv("DH_PCB_ID");
-    return (env_id && env_id[0] != '\0') ? atoi(env_id) : 1;
+    return (env_id && env_id[0] != '\0') ? atoi(env_id) : 0;
+}
+
+static int dh_is_connect(void* self, int slot) {
+    (void)self;
+    return (slot == dh_get_pcbid(NULL)) ? 1 : 0;
+}
+
+static int dh_get_allow_flag(void* self, int slot) {
+    (void)self; (void)slot;
+    return 0x0F;
 }
 
 static int dh_get_link_groupid(int obj, int arg) {
     (void)obj; (void)arg;
-    return 1;
+    const char* env_grp = getenv("DH_LINK_GROUP");
+    return (env_grp && env_grp[0] != '\0') ? atoi(env_grp) : 1;
+}
+
+static int dh_get_total_machine(int obj) {
+    (void)obj;
+    const char* env_tot = getenv("DH_TOTAL_MACHINES");
+    return (env_tot && env_tot[0] != '\0') ? atoi(env_tot) : 1;
+}
+
+static void dh_set_total_machine(void* self, int n) {
+    (void)n;
+    int val = dh_get_total_machine(0);
+    if (val < 1) val = 1;
+    if (val > 4) val = 4;
+    if (self) {
+        uint8_t* pimpl = *(uint8_t**)((uint8_t*)self + 0x24);
+        if (pimpl) {
+            pimpl[0x3B] = (uint8_t)val;
+        }
+    }
+}
+
+static int dh_is_single(int obj, int arg) {
+    (void)obj; (void)arg;
+    return (dh_get_total_machine(0) <= 1) ? 1 : 0;
+}
+
+static int dh_no_conflict(int obj, int a, int b) {
+    (void)obj; (void)a; (void)b;
+    return 0;
+}
+
+static int dh_no_conflict_ip(int obj) {
+    (void)obj;
+    return 0;
+}
+
+static int dh_is_freeplay(int obj) {
+    (void)obj;
+    const char* fp = getenv("TEKNUX_FREEPLAY");
+    return (!fp || fp[0] != '0') ? 1 : 0;
 }
 
 static void apply_deadheat_binary_patches(void) {
@@ -658,12 +722,20 @@ static void apply_deadheat_binary_patches(void) {
     *(uint8_t*)0x084FECA0u = 0xC3u; /* __intel_cpu_indicator_init -> ret */
     *(uint32_t*)0x092FF24Cu = 0x00000800u; /* __intel_cpu_indicator = SSSE3/Core2 */
 
-    /* 2. HASP dongle & PCB ID detours. */
+    /* 2. HASP dongle, single-cabinet standalone mode (TotalMachine=1), & Free Play detours. */
     write_jmp_detour(0x084B9FD0u, (void*)&dh_hasp_login);
     write_jmp_detour(0x084BADC8u, (void*)&dh_hasp_read);
     write_jmp_detour(0x084BA248u, (void*)&dh_hasp_decrypt);
     write_jmp_detour(0x08452890u, (void*)&dh_get_pcbid);
+    write_jmp_detour(0x08452AC0u, (void*)&dh_is_connect);
+    write_jmp_detour(0x08452280u, (void*)&dh_get_allow_flag);
     write_jmp_detour(0x08458500u, (void*)&dh_get_link_groupid);
+    write_jmp_detour(0x084528D0u, (void*)&dh_set_total_machine);
+    write_jmp_detour(0x08452910u, (void*)&dh_get_total_machine);
+    write_jmp_detour(0x08453890u, (void*)&dh_is_single);
+    write_jmp_detour(0x08452AF0u, (void*)&dh_no_conflict);
+    write_jmp_detour(0x0845C0C0u, (void*)&dh_no_conflict_ip);
+    write_jmp_detour(0x08087EC0u, (void*)&dh_is_freeplay);
 
     /* 3. Route ALSA 5.1 surround -> sysdefault for Steam Deck stereo speakers. */
     unprotect_page(0x0858E84Fu);
