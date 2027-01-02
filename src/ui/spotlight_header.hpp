@@ -19,6 +19,13 @@ public:
 
     void set_game(const core::GameEntry& game);
 
+    /// Highlights one of the top action buttons (0=Play, 1=Setting, 2=Add to Steam, -1=none)
+    /// for Steam Deck D-Pad / Stick navigation.
+    void set_gamepad_focus(int action_index);
+
+    /// Invokes the specified action button (0=Play, 1=Setting, 2=Add to Steam).
+    void trigger_action(int action_index);
+
 signals:
     void play_requested(const QString& game_id);
     void settings_requested();

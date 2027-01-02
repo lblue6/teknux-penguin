@@ -150,11 +150,11 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     screenshot_caption_->setFont(caption_font);
     screenshot_caption_->setStyleSheet(QString("color: %1;").arg(BrandPalette::kTextPrimary));
 
-    auto* open_file_btn = new QPushButton("Open Game File / ZIP...", sidebar);
-    open_file_btn->setObjectName("PlayButton");
+    open_file_btn_ = new QPushButton("Open Game File / ZIP...", sidebar);
+    open_file_btn_->setObjectName("PlayButton");
 
-    auto* scan_btn = new QPushButton("Scan Games Folder", sidebar);
-    scan_btn->setObjectName("SteamButton");
+    scan_btn_ = new QPushButton("Scan Games Folder", sidebar);
+    scan_btn_->setObjectName("SteamButton");
 
     side_layout->addLayout(brand_row);
     side_layout->addSpacing(4);
@@ -163,8 +163,8 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
     side_layout->addWidget(screenshot_preview_, 0, Qt::AlignHCenter);
     side_layout->addWidget(screenshot_caption_, 0, Qt::AlignHCenter);
     side_layout->addStretch(1);
-    side_layout->addWidget(open_file_btn);
-    side_layout->addWidget(scan_btn);
+    side_layout->addWidget(open_file_btn_);
+    side_layout->addWidget(scan_btn_);
 
     // Main Content Area
     auto* content_layout = new QVBoxLayout();
@@ -277,7 +277,7 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         }
     });
 
-    connect(open_file_btn, &QPushButton::clicked, this, [this]() {
+    connect(open_file_btn_, &QPushButton::clicked, this, [this]() {
         const QString file = QFileDialog::getOpenFileName(
             this,
             "Select Game Executable or ZIP Archive",
@@ -288,9 +288,11 @@ void MainWindow::setup_ui(bool steam_deck_mode) {
         }
     });
 
-    connect(scan_btn, &QPushButton::clicked, this, [this]() {
+    connect(scan_btn_, &QPushButton::clicked, this, [this]() {
         open_scan_games_dialog();
     });
+
+    update_gamepad_focus_visuals();
 }
 
 void MainWindow::open_settings_dialog() {
@@ -361,6 +363,112 @@ void MainWindow::move_category_selection(int delta) {
         row = (row + delta + count) % count;
     }
     sidebar_nav_->setCurrentRow(row);
+    if (nav_zone_ == NavZone::Sidebar && sidebar_focus_idx_ < count) {
+        sidebar_focus_idx_ = row;
+    }
+}
+
+void MainWindow::update_gamepad_focus_visuals() {
+    const QString focus_ring = "border: 2px solid #F2F6FA;";
+    const QString table_focus = QString("QTableWidget { border: 2px solid %1; }").arg(BrandPalette::kParrotBlueHover);
+    const QString nav_focus   = QString("QListWidget#SidebarNav { border: 2px solid %1; }").arg(BrandPalette::kParrotBlueHover);
+
+    if (spotlight_) {
+        spotlight_->set_gamepad_focus(nav_zone_ == NavZone::ActionButtons ? action_focus_idx_ : -1);
+    }
+    if (open_file_btn_) {
+        open_file_btn_->setStyleSheet(
+            (nav_zone_ == NavZone::Sidebar && sidebar_focus_idx_ == 5) ? focus_ring : QString());
+    }
+    if (scan_btn_) {
+        scan_btn_->setStyleSheet(
+            (nav_zone_ == NavZone::Sidebar && sidebar_focus_idx_ == 6) ? focus_ring : QString());
+    }
+    if (sidebar_nav_) {
+        sidebar_nav_->setStyleSheet(
+            (nav_zone_ == NavZone::Sidebar && sidebar_focus_idx_ < 5) ? nav_focus : QString());
+    }
+    if (game_table_) {
+        game_table_->setStyleSheet(nav_zone_ == NavZone::GameList ? table_focus : QString());
+    }
+}
+
+void MainWindow::handle_gamepad_vertical(int delta) {
+    if (nav_zone_ == NavZone::GameList) {
+        const int row = game_table_ ? game_table_->currentRow() : 0;
+        if (delta < 0 && row <= 0) {
+            nav_zone_ = NavZone::ActionButtons;
+            update_gamepad_focus_visuals();
+            return;
+        }
+        move_game_selection(delta);
+    } else if (nav_zone_ == NavZone::Sidebar) {
+        constexpr int kSidebarItems = 7; // 0..4 categories, 5=Open File, 6=Scan Folder
+        sidebar_focus_idx_ = std::clamp(sidebar_focus_idx_ + delta, 0, kSidebarItems - 1);
+        if (sidebar_nav_ && sidebar_focus_idx_ < sidebar_nav_->count()) {
+            sidebar_nav_->setCurrentRow(sidebar_focus_idx_);
+        }
+        update_gamepad_focus_visuals();
+    } else if (nav_zone_ == NavZone::ActionButtons) {
+        if (delta > 0) {
+            nav_zone_ = NavZone::GameList;
+            update_gamepad_focus_visuals();
+        }
+    }
+}
+
+void MainWindow::handle_gamepad_horizontal(int delta) {
+    if (nav_zone_ == NavZone::Sidebar) {
+        if (delta > 0) {
+            nav_zone_ = NavZone::GameList;
+            update_gamepad_focus_visuals();
+        }
+    } else if (nav_zone_ == NavZone::GameList) {
+        if (delta < 0) {
+            nav_zone_ = NavZone::Sidebar;
+            if (sidebar_nav_ && sidebar_nav_->currentRow() >= 0) {
+                sidebar_focus_idx_ = sidebar_nav_->currentRow();
+            }
+            update_gamepad_focus_visuals();
+        } else if (delta > 0) {
+            nav_zone_ = NavZone::ActionButtons;
+            action_focus_idx_ = 0;
+            update_gamepad_focus_visuals();
+        }
+    } else if (nav_zone_ == NavZone::ActionButtons) {
+        if (delta < 0 && action_focus_idx_ == 0) {
+            nav_zone_ = NavZone::Sidebar;
+            if (sidebar_nav_ && sidebar_nav_->currentRow() >= 0) {
+                sidebar_focus_idx_ = sidebar_nav_->currentRow();
+            }
+        } else {
+            action_focus_idx_ = std::clamp(action_focus_idx_ + delta, 0, 2);
+        }
+        update_gamepad_focus_visuals();
+    }
+}
+
+void MainWindow::handle_gamepad_confirm() {
+    if (nav_zone_ == NavZone::GameList) {
+        const int row = game_table_ ? game_table_->currentRow() : -1;
+        if (row >= 0 && static_cast<size_t>(row) < filtered_indices_.size()) {
+            const auto& selected = all_games_[filtered_indices_[static_cast<size_t>(row)]];
+            handle_launch(QString::fromStdString(selected.id), false);
+        }
+    } else if (nav_zone_ == NavZone::ActionButtons) {
+        if (spotlight_) {
+            spotlight_->trigger_action(action_focus_idx_);
+        }
+    } else if (nav_zone_ == NavZone::Sidebar) {
+        if (sidebar_focus_idx_ == 5 && open_file_btn_) {
+            open_file_btn_->click();
+        } else if (sidebar_focus_idx_ == 6 && scan_btn_) {
+            scan_btn_->click();
+        } else {
+            nav_zone_ = NavZone::GameList;
+            update_gamepad_focus_visuals();
+        }
+    }
 }
 
 void MainWindow::poll_ui_gamepad() {
@@ -417,53 +525,54 @@ void MainWindow::poll_ui_gamepad() {
     const uint32_t edge = pad_btn_state_ & ~pad_prev_btn_state_;
     pad_prev_btn_state_ = pad_btn_state_;
 
-    // Vertical navigation: D-Pad Up/Down or Left Stick Up/Down moves through the game list.
+    // Vertical input: D-Pad hat, D-Pad buttons (13/14), or Left Stick Y.
     int dir_y = 0;
-    if (pad_hat_y_ < -16000 || pad_stick_y_ < -18000) dir_y = -1;
-    else if (pad_hat_y_ > 16000 || pad_stick_y_ > 18000) dir_y = 1;
+    if (pad_hat_y_ < -16000 || pad_stick_y_ < -18000 || (pad_btn_state_ & (1u << 13))) dir_y = -1;
+    else if (pad_hat_y_ > 16000 || pad_stick_y_ > 18000 || (pad_btn_state_ & (1u << 14))) dir_y = 1;
 
     if (dir_y != 0) {
         if (dir_y != pad_dir_y_) {
-            move_game_selection(dir_y);
+            handle_gamepad_vertical(dir_y);
             pad_dir_y_ = dir_y;
-            pad_repeat_y_ticks_ = 17; // ~270 ms initial delay
+            pad_repeat_y_ticks_ = 16; // ~256 ms initial delay
         } else if (--pad_repeat_y_ticks_ <= 0) {
-            move_game_selection(dir_y);
-            pad_repeat_y_ticks_ = 6; // ~96 ms repeat rate
+            handle_gamepad_vertical(dir_y);
+            pad_repeat_y_ticks_ = 5; // ~80 ms repeat rate
         }
     } else {
         pad_dir_y_ = 0;
         pad_repeat_y_ticks_ = 0;
     }
 
-    // Horizontal navigation: D-Pad Left/Right, Left Stick Left/Right, or L1/R1 switches category.
+    // Horizontal input: D-Pad hat, D-Pad buttons (11/12), or Left Stick X.
     int dir_x = 0;
-    if (pad_hat_x_ < -16000 || pad_stick_x_ < -20000) dir_x = -1;
-    else if (pad_hat_x_ > 16000 || pad_stick_x_ > 20000) dir_x = 1;
+    if (pad_hat_x_ < -16000 || pad_stick_x_ < -20000 || (pad_btn_state_ & (1u << 11))) dir_x = -1;
+    else if (pad_hat_x_ > 16000 || pad_stick_x_ > 20000 || (pad_btn_state_ & (1u << 12))) dir_x = 1;
 
     if (dir_x != 0) {
         if (dir_x != pad_dir_x_) {
-            move_category_selection(dir_x);
+            handle_gamepad_horizontal(dir_x);
             pad_dir_x_ = dir_x;
-            pad_repeat_x_ticks_ = 20;
+            pad_repeat_x_ticks_ = 18;
         } else if (--pad_repeat_x_ticks_ <= 0) {
-            move_category_selection(dir_x);
-            pad_repeat_x_ticks_ = 12;
+            handle_gamepad_horizontal(dir_x);
+            pad_repeat_x_ticks_ = 10;
         }
     } else {
         pad_dir_x_ = 0;
         pad_repeat_x_ticks_ = 0;
     }
 
-    if (edge & (1u << 4)) { // L1: previous category
+    if (edge & (1u << 4)) { // L1: quick previous category
         move_category_selection(-1);
-    } else if (edge & (1u << 5)) { // R1: next category
+    } else if (edge & (1u << 5)) { // R1: quick next category
         move_category_selection(1);
-    } else if (edge & (1u << 0)) { // A: launch selected game
-        const int row = game_table_ ? game_table_->currentRow() : -1;
-        if (row >= 0 && static_cast<size_t>(row) < filtered_indices_.size()) {
-            const auto& selected = all_games_[filtered_indices_[static_cast<size_t>(row)]];
-            handle_launch(QString::fromStdString(selected.id), false);
+    } else if (edge & (1u << 0)) { // A: confirm / activate focused item
+        handle_gamepad_confirm();
+    } else if (edge & (1u << 1)) { // B: return focus to game list
+        if (nav_zone_ != NavZone::GameList) {
+            nav_zone_ = NavZone::GameList;
+            update_gamepad_focus_visuals();
         }
     } else if ((edge & (1u << 3)) || (edge & (1u << 7))) { // Y or Start: Settings
         open_settings_dialog();

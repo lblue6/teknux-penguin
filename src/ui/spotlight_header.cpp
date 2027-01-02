@@ -219,4 +219,21 @@ void SpotlightHeader::set_game(const core::GameEntry& game) {
     }
 }
 
+void SpotlightHeader::set_gamepad_focus(int action_index) {
+    const QString focus_ring = "border: 2px solid #F2F6FA;";
+    play_btn_->setStyleSheet(action_index == 0 ? focus_ring : QString());
+    setting_btn_->setStyleSheet(action_index == 1 ? focus_ring : QString());
+    steam_btn_->setStyleSheet(action_index == 2 ? focus_ring : QString());
+}
+
+void SpotlightHeader::trigger_action(int action_index) {
+    if (action_index == 0 && play_btn_) {
+        play_btn_->click();
+    } else if (action_index == 1 && setting_btn_) {
+        setting_btn_->click();
+    } else if (action_index == 2 && steam_btn_) {
+        steam_btn_->click();
+    }
+}
+
 } // namespace parrotlichii::ui
